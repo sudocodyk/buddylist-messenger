@@ -1,148 +1,208 @@
 #!/usr/bin/env python3
-"""Synthesizes the app's ORIGINAL sound effects from scratch with numpy.
+"""Synthesizes the app's ORIGINAL sound effects from scratch (numpy/scipy). No sampled audio.
 
-Nothing here is sampled from or modeled note-for-note on AOL audio; the sounds only
-aim for the same late-90s / early-2000s desktop-messenger mood.
+The sounds are physically-inspired and only aim at the same early-2000s desktop-messenger
+character: creaky wooden door, door slam, bubbly water-drop chimes.
 
-    python3 tools/make_sounds.py   # writes app/src/main/res/raw/*.wav
+    python3 tools/make_sounds.py [--preview DIR]   # writes app/src/main/res/raw/*.wav (44.1 kHz mono 16-bit)
 """
-import os, wave
+import os, sys, wave
 import numpy as np
+from scipy.signal import lfilter, fftconvolve
 
-SR = 22050
-OUT = os.path.join(os.path.dirname(__file__), "..", "app", "src", "main", "res", "raw")
-rng = np.random.default_rng(2004)
+SR = 44100
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app", "src", "main", "res", "raw")
+PEAK = 10 ** (-3 / 20)  # -3 dBFS
+rng = np.random.default_rng(1999)
 
 
-def t_axis(sec):
+def tax(sec):
     return np.arange(int(SR * sec)) / SR
 
 
-def resonator(x, freq, q):
-    """Two-pole band-pass resonator (RBJ biquad)."""
+def bandpass(x, freq, q):
+    """RBJ constant-0dB-peak band-pass biquad."""
     w0 = 2 * np.pi * freq / SR
-    alpha = np.sin(w0) / (2 * q)
-    b0, b2 = alpha, -alpha
-    a0, a1, a2 = 1 + alpha, -2 * np.cos(w0), 1 - alpha
-    b0, b2, a1, a2 = b0 / a0, b2 / a0, a1 / a0, a2 / a0
-    y = np.zeros_like(x)
-    x1 = x2 = y1 = y2 = 0.0
-    for i, xi in enumerate(x):
-        yi = b0 * xi + b2 * x2 - a1 * y1 - a2 * y2
-        x2, x1, y2, y1 = x1, xi, y1, yi
-        y[i] = yi
-    return y
+    al = np.sin(w0) / (2 * q)
+    b = [al, 0, -al]
+    a = [1 + al, -2 * np.cos(w0), 1 - al]
+    return lfilter(b, a, x)
 
 
-def lowpass(x, cutoff):
-    a = np.exp(-2 * np.pi * cutoff / SR)
-    y = np.zeros_like(x)
-    acc = 0.0
-    for i, xi in enumerate(x):
-        acc = (1 - a) * xi + a * acc
-        y[i] = acc
-    return y
+def lowpass(x, fc, order=2):
+    for _ in range(order):
+        a = np.exp(-2 * np.pi * fc / SR)
+        x = lfilter([1 - a], [1, -a], x)
+    return x
 
 
-def creak(sec, rate_from, rate_to, body=(720, 1180, 1900)):
-    """Stick-slip friction creak: a pulse train whose rate wobbles, exciting wood-like resonances."""
+def highpass(x, fc):
+    return x - lowpass(x, fc, 1)
+
+
+def smooth_noise(n, fc):
+    """Slowly varying noise in roughly [-1, 1] (for jitter / pressure wobble)."""
+    v = lowpass(rng.standard_normal(n), fc, 2)
+    return v / (np.max(np.abs(v)) + 1e-9)
+
+
+def creak(sec, f_start, f_end, curve=1.0, pressure=None, bodies=None, jitter=0.07, tension=1.0):
+    """Stick-slip friction creak.
+
+    A hinge sticks, builds up elastic energy, then slips: a pulse train whose rate is the
+    (rising, jittery) slip frequency. The pulses each have a slow build-up and a sharp release
+    (sawtooth-like), amplitude follows an irregular pressure curve (grabs and lets go), and the
+    result is pushed through wood-body resonances.
+    """
     n = int(SR * sec)
     t = np.arange(n) / SR
-    rate = np.interp(t, [0, sec * 0.35, sec * 0.7, sec], [rate_from, rate_to * 1.15, rate_to * 0.8, rate_to])
-    rate *= 1 + 0.08 * np.sin(2 * np.pi * 5.3 * t)
-    phase = np.cumsum(rate / SR)
-    pulses = np.zeros(n)
-    idx = np.nonzero(np.diff(np.floor(phase)) > 0)[0]
-    pulses[idx] = 1.0 * (0.7 + 0.3 * rng.random(len(idx)))
-    out = sum(resonator(pulses, f, 18 + 6 * k) * (1.0 / (k + 1)) for k, f in enumerate(body))
-    out += 0.03 * lowpass(rng.standard_normal(n), 2500)
-    env = np.minimum(1, t / 0.04) * np.minimum(1, (sec - t) / 0.12)
-    return out * env
+    u = t / sec
+    f0 = f_start * (f_end / f_start) ** (u ** curve)
+    f0 = f0 * (1 + jitter * smooth_noise(n, 35) + 0.02 * smooth_noise(n, 400))
+    phase = np.cumsum(f0 / SR)
+    frac = phase % 1.0
+    # sawtooth-ish: slow stick ramp, fast slip. 'tension' sharpens the release (more squeal)
+    saw = frac ** (1.0 + 0.8 * tension) - 0.5
+    # random per-slip amplitude
+    cyc = np.floor(phase).astype(int)
+    amp_per = 0.75 + 0.25 * rng.random(cyc.max() + 2)
+    exc = saw * amp_per[cyc]
+    exc += 0.12 * rng.standard_normal(n) * (1 - frac) ** 3  # rosin-like grit right at slip
+    if bodies is None:
+        bodies = [(540, 14, 1.0), (1130, 20, 0.8), (1900, 24, 0.6), (3100, 28, 0.35)]
+    out = sum(g * bandpass(exc, f, q) for f, q, g in bodies)
+    if pressure is None:
+        pressure = np.ones(n)
+    return out * pressure
 
 
-def thud(sec=0.35, freq=68):
-    t = t_axis(sec)
-    tone = np.sin(2 * np.pi * freq * t * (1 - 0.25 * t)) * np.exp(-t * 14)
-    knock = lowpass(rng.standard_normal(len(t)), 900) * np.exp(-t * 45) * 2.5
-    return tone + knock
+def pressure_curve(sec, knots, wobble=0.35, seed_fc=9):
+    n = int(SR * sec)
+    t = np.arange(n) / SR
+    base = np.interp(t, [k[0] * sec for k in knots], [k[1] for k in knots])
+    w = 1 + wobble * smooth_noise(n, seed_fc)
+    return np.clip(base * w, 0, None)
 
 
-def click(sec=0.03, freq=3200):
-    t = t_axis(sec)
-    return resonator(rng.standard_normal(len(t)) * np.exp(-t * 300), freq, 6) * 3
+def room_ir(sec=0.45, rt=0.3, brightness=2800):
+    n = int(SR * sec)
+    t = np.arange(n) / SR
+    ir = rng.standard_normal(n) * np.exp(-6.9 * t / rt)
+    ir = lowpass(ir, brightness, 1)
+    ir[: int(0.004 * SR)] *= np.linspace(0, 1, int(0.004 * SR))
+    return ir / np.sqrt(np.sum(ir ** 2))
 
 
-def bell(freq, sec, decay):
-    t = t_axis(sec)
-    partials = [(1.0, 1.0), (2.01, 0.45), (2.76, 0.22), (4.07, 0.12)]
-    s = sum(a * np.sin(2 * np.pi * freq * m * t) * np.exp(-t * decay * (1 + 0.6 * m)) for m, a in partials)
-    return s * np.minimum(1, t / 0.004)
+def reverb(x, wet=0.35, **kw):
+    ir = room_ir(**kw)
+    y = fftconvolve(x, ir)[: len(x)]
+    return x * (1 - wet) + y * wet * 3.0
 
 
-def glide(f0, f1, sec):
-    t = t_axis(sec)
-    f = np.geomspace(f0, f1, len(t))
-    ph = 2 * np.pi * np.cumsum(f) / SR
-    s = np.sin(ph) + 0.25 * np.sin(2 * ph)
-    return s * np.sin(np.pi * t / sec) ** 1.5
+def place(dst, src, at):
+    i = int(at * SR)
+    end = min(len(dst), i + len(src))
+    dst[i:end] += src[: end - i]
 
 
-def mix(*parts):
-    n = max(off + len(p) for off, p in parts)
-    out = np.zeros(n)
-    for off, p in parts:
-        out[off:off + len(p)] += p
-    return out
-
-
-def save(name, x, peak=0.85):
+def finalize(x, name, fade_in=0.004, fade_out=0.03, preview=None):
     x = x - np.mean(x)
-    x = x / (np.max(np.abs(x)) + 1e-9) * peak
-    fade = min(len(x), int(SR * 0.01))
-    x[-fade:] *= np.linspace(1, 0, fade)
-    data = (x * 32767).astype("<i2")
+    fi, fo = int(fade_in * SR), int(fade_out * SR)
+    x[:fi] *= np.sin(np.linspace(0, np.pi / 2, fi)) ** 2
+    x[-fo:] *= np.cos(np.linspace(0, np.pi / 2, fo)) ** 2
+    x = x / np.max(np.abs(x)) * PEAK
+    data = np.round(x * 32767).astype("<i2")
     os.makedirs(OUT, exist_ok=True)
     with wave.open(os.path.join(OUT, name + ".wav"), "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
         w.setframerate(SR)
         w.writeframes(data.tobytes())
-    print(name, f"{len(x) / SR:.2f}s")
+    print(f"{name}: {len(x) / SR:.2f}s peak={np.max(np.abs(x)):.3f}")
 
 
-s = lambda sec: int(SR * sec)
+def door_open():
+    """Buddy signs on: wooden hinge creaks upward, squeals, then the door swings free."""
+    sec = 1.2
+    n = int(SR * sec)
+    p = pressure_curve(sec, [(0, 0), (0.04, 0.5), (0.3, 0.85), (0.6, 1.0), (0.82, 0.7), (0.93, 0.15), (1, 0)], wobble=0.5)
+    c = creak(sec, 150, 780, curve=0.85, pressure=p)
+    # second, higher "squeak" layer in the last half (the hinge sings as it frees up)
+    sq_p = pressure_curve(sec, [(0, 0), (0.35, 0), (0.55, 0.5), (0.8, 0.6), (0.95, 0)], wobble=0.5, seed_fc=7)
+    sq = creak(sec, 330, 1500, curve=0.9, pressure=sq_p, bodies=[(1500, 22, 1.0), (2400, 26, 0.7), (3600, 30, 0.35)], jitter=0.05)
+    x = c / (np.max(np.abs(c)) + 1e-9) + 0.55 * sq / (np.max(np.abs(sq)) + 1e-9)
+    # faint latch tick at start and soft airy swing at end
+    tick = bandpass(rng.standard_normal(int(0.02 * SR)), 1800, 3) * np.exp(-tax(0.02) * 260)
+    x[: len(tick)] += 0.35 * tick / (np.max(np.abs(tick)) + 1e-9)
+    air = bandpass(rng.standard_normal(n), 700, 0.8) * pressure_curve(sec, [(0, 0), (0.7, 0), (0.9, 0.18), (1, 0)], wobble=0.1)
+    x += air * 0.5
+    x = reverb(x, wet=0.18, sec=0.3, rt=0.18)
+    return x
 
-# Buddy signs on: latch click, then a slow rising creak as the door swings open.
-door_open = mix((0, click(0.03, 2600) * 0.15), (s(0.05), lowpass(creak(0.95, 22, 70), 3200) * 1.0))
-door_open = np.tanh(door_open / np.max(np.abs(door_open)) * 2.2)
-save("door_open", door_open)
 
-# Buddy signs off: a short fast creak, then the door slams and the latch catches.
-door_close = mix((0, creak(0.28, 60, 95, body=(640, 1050, 1700)) * 0.7),
-                 (s(0.26), thud(0.4, 64) * 1.2),
-                 (s(0.27), click(0.03, 2200) * 0.3))
-door_close = np.tanh(door_close / np.max(np.abs(door_close)) * 1.8)
-save("door_close", door_close)
+def door_close():
+    """Buddy signs off: short descending creak, then a solid wooden slam with room tail."""
+    sec = 1.0
+    n = int(SR * sec)
+    cs = 0.32
+    p = pressure_curve(cs, [(0, 0), (0.1, 0.8), (0.8, 1.0), (1, 0.55)], wobble=0.4)
+    c = creak(cs, 560, 190, curve=0.9, pressure=p)
+    c = c / (np.max(np.abs(c)) + 1e-9) * 0.5
+    x = np.zeros(n)
+    place(x, c, 0.0)
+    t0 = 0.30  # slam moment
+    ts = tax(0.6)
+    # broadband impact: filtered noise burst
+    burst = lowpass(rng.standard_normal(len(ts)), 3200) * np.exp(-ts * 70)
+    burst += 0.8 * bandpass(rng.standard_normal(len(ts)), 900, 1.2) * np.exp(-ts * 38)
+    # low thump: panel + frame resonances, slightly downward glide
+    thump = np.zeros(len(ts))
+    for f, d, g in [(78, 15, 1.0), (118, 22, 0.7), (190, 30, 0.45), (310, 40, 0.3)]:
+        ff = f * (1 - 0.12 * np.minimum(ts / 0.1, 1))
+        thump += g * np.sin(2 * np.pi * np.cumsum(ff) / SR) * np.exp(-ts * d)
+    # wood body ring of the door panel
+    ring = sum(g * bandpass(rng.standard_normal(len(ts)) * np.exp(-ts * 120), f, 20) for f, g in [(420, 1.0), (760, 0.6)])
+    slam = 1.0 * burst / np.max(np.abs(burst)) + 1.3 * thump / np.max(np.abs(thump)) + 0.7 * ring / (np.max(np.abs(ring)) + 1e-9)
+    place(x, slam, t0)
+    # latch rebound: tiny second knock
+    knock = bandpass(rng.standard_normal(int(0.05 * SR)), 1400, 4) * np.exp(-tax(0.05) * 120)
+    place(x, 0.35 * knock / np.max(np.abs(knock)), t0 + 0.085)
+    x = reverb(x, wet=0.35, sec=0.55, rt=0.38, brightness=2200)
+    return x
 
-# Incoming IM: a quick upward "bwip" followed by a small two-note chime.
-im_in = mix((0, glide(520, 1250, 0.09) * 0.55),
-            (s(0.085), bell(1175, 0.45, 9) * 0.7),
-            (s(0.16), bell(1568, 0.5, 8) * 0.6))
-save("im_receive", im_in)
 
-# Outgoing IM: an airy band-passed whoosh that sweeps upward.
-n = s(0.36)
-t = np.arange(n) / SR
-noise = rng.standard_normal(n)
-sweep = np.zeros(n)
-for k, (f0, f1) in enumerate([(500, 2600), (900, 4200)]):
-    seg = np.zeros(n)
-    blocks = 24
-    for b in range(blocks):
-        a, z = b * n // blocks, (b + 1) * n // blocks
-        f = f0 + (f1 - f0) * (b / blocks) ** 1.3
-        seg[a:z] = resonator(noise[max(0, a - 400):z], f, 2.2)[-(z - a):]
-    sweep += seg / (k + 1)
-env = np.sin(np.pi * np.clip(t / 0.36, 0, 1)) ** 2 * np.minimum(1, (0.36 - t) / 0.05 + 0.2)
-im_out = mix((0, sweep * env), (0, glide(700, 1100, 0.06) * 0.08))
-save("im_send", im_out, peak=0.7)
+def drop(f0, f1, sec, decay, bend_tau=0.03, partial2=0.12):
+    """Water-drop / bubble: sine whose pitch glides quickly toward f1, with quick exponential decay."""
+    t = tax(sec)
+    f = f1 + (f0 - f1) * np.exp(-t / bend_tau)
+    ph = 2 * np.pi * np.cumsum(f) / SR
+    s = np.sin(ph) + partial2 * np.sin(2 * ph + 0.4)
+    env = np.exp(-t * decay) * np.minimum(1, t / 0.004)
+    nf = int(len(t) * 0.35)
+    env[-nf:] *= np.cos(np.linspace(0, np.pi / 2, nf)) ** 2  # no click when the drop is cut
+    return s * env
+
+
+def im_receive():
+    """Two rising bubbly notes: 'boo-doop'."""
+    n = int(SR * 0.4)
+    x = np.zeros(n)
+    place(x, drop(560, 800, 0.2, 13, bend_tau=0.05) * 0.9, 0.0)
+    place(x, drop(820, 1240, 0.27, 11, bend_tau=0.06) * 1.0, 0.115)
+    x = reverb(x, wet=0.12, sec=0.15, rt=0.1, brightness=4000)
+    return x
+
+
+def im_send():
+    """Short soft descending bubbly 'blip'."""
+    n = int(SR * 0.22)
+    x = np.zeros(n)
+    place(x, drop(1500, 820, 0.2, 21, bend_tau=0.035, partial2=0.08), 0.0)
+    return x
+
+
+if __name__ == "__main__":
+    finalize(door_open(), "door_open", fade_in=0.01, fade_out=0.06)
+    finalize(door_close(), "door_close", fade_in=0.006, fade_out=0.08)
+    finalize(im_receive(), "im_receive", fade_in=0.003, fade_out=0.04)
+    finalize(im_send(), "im_send", fade_in=0.003, fade_out=0.03)

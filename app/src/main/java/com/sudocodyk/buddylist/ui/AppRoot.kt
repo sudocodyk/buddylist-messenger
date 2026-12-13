@@ -62,6 +62,11 @@ fun AppRoot(vm: BuddyViewModel) {
             val target = pickTarget
             if (u != null && target != null) vm.sendImage(target, u)
         }
+        var soundTarget by rememberSaveable { mutableStateOf<com.sudocodyk.buddylist.platform.Sounds.Fx?>(null) }
+        val soundPicker = rememberLauncherForActivityResult(AudioFilePicker()) { u ->
+            val target = soundTarget
+            if (u != null && target != null) vm.chooseSound(target, u)
+        }
         fun requestNotifications() {
             if (Build.VERSION.SDK_INT >= 33) notifLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
         }
@@ -187,6 +192,10 @@ fun AppRoot(vm: BuddyViewModel) {
                             onTestConnection = vm::testConnection,
                             onSignOff = { panel = null; vm.signOff() },
                             onClose = { panel = null },
+                            customSounds = vm.customSounds,
+                            onPreviewSound = vm::previewSound,
+                            onChooseSound = { soundTarget = it; soundPicker.launch(AUDIO_MIME_TYPES) },
+                            onResetSound = vm::resetSound,
                         )
                         Panel.AwayPicker -> AwayPicker(
                             messages = local.awayMessages,
@@ -282,4 +291,27 @@ fun AppRoot(vm: BuddyViewModel) {
             }
         }
     }
+}
+
+/**
+ * System file picker (Storage Access Framework) for a sound clip. Opens in the Downloads folder when it can,
+ * and lists mp3, wav, flac, ogg/opus and other audio, plus files whose type the provider reports as unknown.
+ */
+private val AUDIO_MIME_TYPES = arrayOf(
+    "audio/*", "audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave",
+    "audio/flac", "audio/x-flac", "audio/ogg", "application/ogg", "audio/opus", "audio/mp4", "audio/aac",
+    "audio/x-m4a", "application/octet-stream",
+)
+
+private class AudioFilePicker : ActivityResultContracts.OpenDocument() {
+    override fun createIntent(context: android.content.Context, input: Array<String>): android.content.Intent =
+        super.createIntent(context, input).apply {
+            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (Build.VERSION.SDK_INT >= 26) {
+                putExtra(
+                    android.provider.DocumentsContract.EXTRA_INITIAL_URI,
+                    android.net.Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADownload"),
+                )
+            }
+        }
 }

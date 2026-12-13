@@ -172,6 +172,25 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
 
     fun updateSettings(f: (Settings) -> Settings) = updateLocal { it.copy(settings = f(it.settings)) }
 
+    /** Events whose sound is a user-chosen file rather than the built-in one. */
+    var customSounds by mutableStateOf(sounds.customSet()); private set
+
+    fun previewSound(fx: Sounds.Fx) = sounds.play(fx)
+
+    fun chooseSound(fx: Sounds.Fx, uri: android.net.Uri) {
+        viewModelScope.launch {
+            val problem = withContext(Dispatchers.IO) { sounds.importCustom(fx, uri) }
+            customSounds = sounds.customSet()
+            if (problem != null) dialog = AimDialog("Sounds", problem)
+            else sounds.play(fx)
+        }
+    }
+
+    fun resetSound(fx: Sounds.Fx) {
+        sounds.reset(fx)
+        customSounds = sounds.customSet()
+    }
+
     private fun play(fx: Sounds.Fx) {
         if (local.settings.sounds) sounds.play(fx)
     }

@@ -35,6 +35,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.sudocodyk.buddylist.platform.Sounds
 import com.sudocodyk.buddylist.domain.AwayMessage
 import com.sudocodyk.buddylist.domain.Buddy
 import com.sudocodyk.buddylist.domain.BuddyLogic
@@ -349,6 +350,10 @@ fun SetupWindow(
     onSignOff: () -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
+    customSounds: Set<Sounds.Fx> = emptySet(),
+    onPreviewSound: (Sounds.Fx) -> Unit = {},
+    onChooseSound: (Sounds.Fx) -> Unit = {},
+    onResetSound: (Sounds.Fx) -> Unit = {},
 ) {
     val p = LocalWin.current
     WinWindow("Buddy List Setup", modifier.fillMaxSize(), icon = { AppMark() }, onClose = onClose) {
@@ -361,6 +366,26 @@ fun SetupWindow(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         BasicText("Notifications are blocked.", Modifier.weight(1f), style = WinText.small.copy(color = Color(0xFFAA0000)))
                         WinButton("Allow", onRequestNotifications, minWidth = 64.dp)
+                    }
+                }
+            }
+            WinGroupBox("Sounds", Modifier.fillMaxWidth()) {
+                BasicText(
+                    if (settings.sounds) "Pick your own clip for any event, or keep the built-in sound." else "Sounds are turned off above. You can still preview them here.",
+                    style = WinText.small.copy(color = Color(0xFF555555)),
+                )
+                Sounds.Fx.entries.forEach { fx ->
+                    val custom = fx in customSounds
+                    Column(Modifier.fillMaxWidth().padding(top = 6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            BasicText(fx.label, Modifier.weight(1f), style = WinText.uiBold)
+                            BasicText(if (custom) "Custom file" else "Built-in", style = WinText.small.copy(color = if (custom) p.link else Color(0xFF555555)))
+                        }
+                        Row(Modifier.padding(top = 3.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            WinButton("Play", { onPreviewSound(fx) }, minWidth = 56.dp)
+                            WinButton("Choose file...", { onChooseSound(fx) }, minWidth = 100.dp)
+                            WinButton("Reset", { onResetSound(fx) }, enabled = custom, minWidth = 56.dp)
+                        }
                     }
                 }
             }

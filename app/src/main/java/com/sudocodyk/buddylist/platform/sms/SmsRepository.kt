@@ -18,6 +18,9 @@ import android.telephony.SmsManager
 import androidx.core.content.ContextCompat
 import com.sudocodyk.buddylist.data.Contact
 import com.sudocodyk.buddylist.domain.AddressKey
+import com.sudocodyk.buddylist.domain.MmsRecipients
+import com.sudocodyk.buddylist.domain.SmsDelivery
+import com.sudocodyk.buddylist.domain.SmsPaging
 import com.sudocodyk.buddylist.domain.SmsMessage
 import com.sudocodyk.buddylist.domain.SmsRole
 import com.sudocodyk.buddylist.domain.SmsRoleState
@@ -67,8 +70,40 @@ class SmsRepository(private val context: Context) {
     fun canSend(): Boolean = hasTelephony() && granted(Manifest.permission.SEND_SMS)
     fun canReadContacts(): Boolean = granted(Manifest.permission.READ_CONTACTS)
 
-    /** Most recent SMS threads (newest first), scanning at most [maxRows] messages. */
+    /** Most recent SMS + MMS threads (newest first). */
     fun threads(maxThreads: Int = 300, maxRows: Int = 6000): List<SmsThread> {
+        val sms = smsThreads(maxThreads, maxRows)
+        if (!canRead()) return sms
+        val byId = LinkedHashMap<Long, SmsThread>()
+        sms.forEach { byId[it.threadId] = it }
+        // MMS: picture messages and group texts live in Telephony.Mms, in the same thread ids.
+        val mms = MmsStore(context)
+        val rows = mms.rows(null, maxRows / 3)
+        val unreadMms = HashMap<Long, Int>()
+        rows.forEach { r -> if (r.box == 1 && !r.read) unreadMms[r.threadId] = (unreadMms[r.threadId] ?: 0) + 1 }
+        val newestMms = LinkedHashMap<Long, MmsStore.MmsRow>()
+        rows.forEach { r -> if (r.threadId !in newestMms) newestMms[r.threadId] = r }
+        val self = if (newestMms.isEmpty()) emptyList() else mms.selfNumbers()
+        for ((tid, r) in newestMms) {
+            if (byId.size >= maxThreads && tid !in byId) continue
+            val prev = byId[tid]
+            val a = mms.addrs(r.id)
+            // Received: sender + everyone else it went to; sent by us: everyone it went to. Minus this phone.
+            val people = if (r.box == 1) MmsRecipients.participants(a.from, a.to, a.cc, self) else MmsRecipients.participants(null, a.to, a.cc, self)
+            val newer = prev == null || r.dateMillis > prev.date
+            val snippet = if (newer) mms.parts(r.id).let { p -> MmsRecipients.snippet(p.text, r.subject, p.attachments.map { it.mimeType }) } else prev!!.snippet
+            val address = prev?.address ?: people.firstOrNull() ?: a.from ?: continue
+            byId[tid] = SmsThread(
+                threadId = tid, address = address, snippet = snippet,
+                date = maxOf(prev?.date ?: 0L, r.dateMillis), unread = (prev?.unread ?: 0) + (unreadMms[tid] ?: 0),
+                lastFromMe = if (newer) r.box != 1 else prev!!.lastFromMe,
+                recipients = people,
+            )
+        }
+        return byId.values.sortedByDescending { it.date }
+    }
+
+    private fun smsThreads(maxThreads: Int, maxRows: Int): List<SmsThread> {
         if (!canRead()) return emptyList()
         val out = LinkedHashMap<Long, SmsThread>()
         val unread = HashMap<Long, Int>()
@@ -94,22 +129,60 @@ class SmsRepository(private val context: Context) {
         return out.values.map { it.copy(unread = unread[it.threadId] ?: 0) }
     }
 
-    /** Messages in a thread, oldest first. */
-    fun messages(threadId: Long, limit: Int = 300): List<SmsMessage> {
-        if (!canRead()) return emptyList()
-        val out = ArrayList<SmsMessage>()
+    /** One page of a thread: the newest [limit] SMS + MMS, oldest first, and whether older ones exist. */
+    data class Page(val messages: List<SmsMessage>, val hasMore: Boolean)
+
+    /**
+     * Messages in a thread, oldest first: the newest [limit] across SMS and MMS. There is no hard
+     * ceiling; "Load earlier messages" asks again with a bigger limit (SmsPaging).
+     */
+    fun messages(threadId: Long, limit: Int = SmsPaging.FIRST_PAGE): Page {
+        if (!canRead()) return Page(emptyList(), false)
+        val sms = ArrayList<SmsMessage>()
+        var smsTotal = 0
         runCatching {
             resolver.query(
                 Telephony.Sms.CONTENT_URI,
-                arrayOf(Telephony.Sms._ID, Telephony.Sms.THREAD_ID, Telephony.Sms.ADDRESS, Telephony.Sms.BODY, Telephony.Sms.DATE, Telephony.Sms.TYPE),
+                arrayOf(Telephony.Sms._ID, Telephony.Sms.THREAD_ID, Telephony.Sms.ADDRESS, Telephony.Sms.BODY, Telephony.Sms.DATE, Telephony.Sms.TYPE, Telephony.Sms.STATUS),
                 Telephony.Sms.THREAD_ID + "=?", arrayOf(threadId.toString()), Telephony.Sms.DEFAULT_SORT_ORDER,
             )?.use { c ->
-                while (c.moveToNext() && out.size < limit) {
-                    out += SmsMessage(c.getLong(0), c.getLong(1), c.getString(2).orEmpty(), c.getString(3).orEmpty(), c.getLong(4), c.getInt(5))
+                smsTotal = c.count
+                while (c.moveToNext() && sms.size < limit) {
+                    sms += SmsMessage(c.getLong(0), c.getLong(1), c.getString(2).orEmpty(), c.getString(3).orEmpty(), c.getLong(4), c.getInt(5), status = if (c.isNull(6)) -1 else c.getInt(6))
                 }
             }
         }
-        return out.asReversed().toList()
+        val mms = MmsStore(context)
+        val mmsTotal = IntArray(1)
+        val mmsRows = mms.rows(threadId, limit, mmsTotal)
+        // Light rows first; only the MMS that make the page get their parts/addresses read.
+        val light = sms.map { Triple(it.date, it as Any, false) } + mmsRows.map { Triple(it.dateMillis, it as Any, true) }
+        val (page, more) = SmsPaging.newest(light, emptyList(), smsTotal + mmsTotal[0], limit) { it.first }
+        val out = page.map { (_, item, isMms) -> if (isMms) mms.message(item as MmsStore.MmsRow) else item as SmsMessage }
+        return Page(out.asReversed(), more)
+    }
+
+    /**
+     * Marks outbox rows that never got a sent report (radio lost the broadcast, app killed mid-send)
+     * as failed, so they show "Not sent. Tap to try again." instead of "Sending..." forever.
+     */
+    fun recoverStaleOutbox(now: Long = System.currentTimeMillis()): Int {
+        if (roleState() != SmsRoleState.DEFAULT) return 0
+        var fixed = 0
+        runCatching {
+            resolver.query(
+                Telephony.Sms.CONTENT_URI, arrayOf(Telephony.Sms._ID, Telephony.Sms.TYPE, Telephony.Sms.DATE),
+                Telephony.Sms.TYPE + " IN (?, ?)", arrayOf(Telephony.Sms.MESSAGE_TYPE_OUTBOX.toString(), Telephony.Sms.MESSAGE_TYPE_QUEUED.toString()), null,
+            )?.use { c ->
+                while (c.moveToNext()) {
+                    if (SmsDelivery.isStaleOutbox(c.getInt(1), c.getLong(2), now)) {
+                        markType(Uri.withAppendedPath(Telephony.Sms.CONTENT_URI, c.getLong(0).toString()), Telephony.Sms.MESSAGE_TYPE_FAILED)
+                        fixed++
+                    }
+                }
+            }
+        }
+        return fixed
     }
 
     fun markRead(threadId: Long) {
@@ -117,6 +190,10 @@ class SmsRepository(private val context: Context) {
         runCatching {
             val v = ContentValues().apply { put(Telephony.Sms.READ, 1); put(Telephony.Sms.SEEN, 1) }
             resolver.update(Telephony.Sms.CONTENT_URI, v, Telephony.Sms.THREAD_ID + "=? AND " + Telephony.Sms.READ + "=0", arrayOf(threadId.toString()))
+        }
+        runCatching {
+            val v = ContentValues().apply { put(Telephony.Mms.READ, 1); put(Telephony.Mms.SEEN, 1) }
+            resolver.update(Telephony.Mms.CONTENT_URI, v, Telephony.Mms.THREAD_ID + "=? AND " + Telephony.Mms.READ + "=0", arrayOf(threadId.toString()))
         }
     }
 
@@ -158,21 +235,31 @@ class SmsRepository(private val context: Context) {
                 put(Telephony.Sms.READ, 1)
                 put(Telephony.Sms.SEEN, 1)
                 put(Telephony.Sms.TYPE, Telephony.Sms.MESSAGE_TYPE_OUTBOX)
+                put(Telephony.Sms.STATUS, Telephony.Sms.STATUS_PENDING) // until the delivery report arrives
             }
             resolver.insert(Telephony.Sms.Outbox.CONTENT_URI, v)
         }.getOrNull() else null
-        val sent = ArrayList<PendingIntent>()
-        for (i in parts.indices) {
+        val base = (System.nanoTime() and 0x3FFFFFF).toInt() * 2
+        fun report(action: String, i: Int): PendingIntent {
             val intent = Intent(context, SmsStatusReceiver::class.java)
-                .setAction(SmsStatusReceiver.ACTION_SENT)
+                .setAction(action)
                 .putExtra(SmsStatusReceiver.EXTRA_URI, uri?.toString())
                 .putExtra(SmsStatusReceiver.EXTRA_PART, i)
                 .putExtra(SmsStatusReceiver.EXTRA_PARTS, parts.size)
-            sent += PendingIntent.getBroadcast(context, (System.nanoTime() and 0x7FFFFFF).toInt() + i, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            // Delivery reports come back with the status PDU as fill-in extras, so that one must be mutable.
+            val mutability = if (action == SmsStatusReceiver.ACTION_DELIVERED && Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else PendingIntent.FLAG_IMMUTABLE
+            val code = base + i * 2 + if (action == SmsStatusReceiver.ACTION_DELIVERED) 1 else 0
+            return PendingIntent.getBroadcast(context, code, intent, mutability or PendingIntent.FLAG_UPDATE_CURRENT)
+        }
+        val sent = ArrayList<PendingIntent>()
+        val delivered = ArrayList<PendingIntent>()
+        for (i in parts.indices) {
+            sent += report(SmsStatusReceiver.ACTION_SENT, i)
+            delivered += report(SmsStatusReceiver.ACTION_DELIVERED, i)
         }
         try {
-            if (parts.size <= 1) sm.sendTextMessage(address, null, text, sent.firstOrNull(), null)
-            else sm.sendMultipartTextMessage(address, null, parts, sent, null)
+            if (parts.size <= 1) sm.sendTextMessage(address, null, text, sent.firstOrNull(), delivered.firstOrNull())
+            else sm.sendMultipartTextMessage(address, null, parts, sent, delivered)
         } catch (e: Exception) {
             uri?.let { markType(it, Telephony.Sms.MESSAGE_TYPE_FAILED) }
             throw e
@@ -182,6 +269,11 @@ class SmsRepository(private val context: Context) {
 
     fun markType(uri: Uri, type: Int) {
         runCatching { resolver.update(uri, ContentValues().apply { put(Telephony.Sms.TYPE, type) }, null, null) }
+    }
+
+    /** Delivery report result (Telephony.Sms.STATUS_*). */
+    fun markStatus(uri: Uri, status: Int) {
+        runCatching { resolver.update(uri, ContentValues().apply { put(Telephony.Sms.STATUS, status) }, null, null) }
     }
 
     fun currentType(uri: Uri): Int? = runCatching {

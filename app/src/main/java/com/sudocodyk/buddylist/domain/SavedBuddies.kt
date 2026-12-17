@@ -13,6 +13,11 @@ enum class Channel(val label: String) {
  * Android SMS threads, contacts and the saved Buddy List.
  *  "+1 (555) 123-4567", "15551234567", "tel:555-123-4567", "smsto:5551234567" -> "5551234567"
  *  "Dan@Example.com" -> "dan@example.com"; short codes stay as-is ("72975").
+ *
+ * Only US/NANP numbers (+1 plus 10 digits) collapse to their 10 digits. Every other country keeps its
+ * full international number with a "+" ("+44 7700 900123" -> "+447700900123"), so "+44..." and
+ * "+61..." numbers that happen to share their last 10 digits never merge with each other or with a
+ * US number. "00" and "011" international dialling prefixes are treated like "+".
  */
 object AddressKey {
     private val schemes = listOf("smsto:", "sms:", "mmsto:", "mms:", "tel:", "imessage:", "mailto:")
@@ -31,7 +36,28 @@ object AddressKey {
         if (t.contains('@')) return t.lowercase()
         val digits = t.filter { it.isDigit() }
         if (digits.isEmpty()) return t.lowercase()
-        return if (digits.length > 10) digits.takeLast(10) else digits
+        return phoneKey(t, digits)
+    }
+
+    /** Key for a phone number; see the class comment. */
+    fun phoneKey(raw: String, digits: String = raw.filter { it.isDigit() }): String {
+        val plus = raw.trimStart().startsWith("+")
+        val intl: String? = when {
+            plus -> digits
+            digits.startsWith("011") && digits.length > 10 -> digits.removePrefix("011")
+            digits.startsWith("00") && digits.length > 9 -> digits.removePrefix("00")
+            else -> null
+        }
+        if (intl != null) {
+            if (intl.length == 11 && intl.startsWith("1")) return intl.substring(1) // +1 NANP
+            return "+$intl"
+        }
+        return when {
+            digits.length == 11 && digits.startsWith("1") -> digits.substring(1) // 1-555-123-4567
+            // 12+ digits with no prefix: an international number missing its "+" (e.g. "447700900123").
+            digits.length >= 12 && digits[0] != '0' -> "+$digits"
+            else -> digits // 10-digit US numbers, national formats, short codes
+        }
     }
 
     fun isPhone(raw: String?): Boolean {

@@ -61,14 +61,20 @@ object BuddySearch {
 /** Puts iMessage (BlueBubbles) and Android SMS messages into one transcript. */
 object UnifiedTranscript {
     const val SMS_PREFIX = "sms:"
+    const val MMS_PREFIX = "mms:"
 
     fun fromSms(s: SmsMessage, chatKey: String): Message = Message(
-        guid = SMS_PREFIX + s.id,
+        guid = (if (s.isMms) MMS_PREFIX else SMS_PREFIX) + s.id,
         text = s.body,
         isFromMe = s.isFromMe,
         dateCreated = s.date,
         handleAddress = if (s.isFromMe) null else s.address,
         chatGuid = chatKey,
+        subject = s.subject,
+        attachments = s.attachments.map { a ->
+            com.sudocodyk.buddylist.data.Attachment(guid = a.uri, mimeType = a.mimeType, transferName = a.name)
+        },
+        dateDelivered = if (s.delivered) s.date else null,
         localState = when {
             s.failed -> Message.LocalState.FAILED
             s.pending -> Message.LocalState.SENDING
@@ -76,11 +82,14 @@ object UnifiedTranscript {
         },
     )
 
-    fun channelOf(m: Message): Channel = if (m.guid.startsWith(SMS_PREFIX)) Channel.SMS else Channel.IMESSAGE
+    fun channelOf(m: Message): Channel = if (m.guid.startsWith(SMS_PREFIX) || m.guid.startsWith(MMS_PREFIX)) Channel.SMS else Channel.IMESSAGE
+
+    /** True for an Android SMS/MMS row (as opposed to an iMessage from BlueBubbles). */
+    fun isAndroid(m: Message): Boolean = channelOf(m) == Channel.SMS
 
     /** Optimistic SMS rows are dropped once the real provider row with the same text shows up. */
     fun stillPending(pending: List<SmsMessage>, stored: List<SmsMessage>): List<SmsMessage> = pending.filter { p ->
-        p.failed || stored.none { s -> s.isFromMe && s.body == p.body && s.date >= p.date - 120_000 }
+        p.failed || stored.none { s -> s.isFromMe && !s.isMms && s.body == p.body && s.date >= p.date - 120_000 }
     }
 
     fun merge(bb: List<Message>, sms: List<SmsMessage>, pending: List<SmsMessage>, chatKey: String): List<Message> {

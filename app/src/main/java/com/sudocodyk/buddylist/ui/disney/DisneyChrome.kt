@@ -167,7 +167,15 @@ fun BuddyBadge(name: String, size: Dp = 34.dp, pinned: Boolean = false, group: B
             Modifier.size(size).clip(CircleShape).background(if (group) Dz.Burgundy else Dz.Navy).border(2.dp, Dz.Gold, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
-            BasicText(initials, style = Dz.title.copy(fontSize = (size.value * 0.36f).sp, color = Dz.Cream), maxLines = 1, softWrap = false)
+            // Fixed to the badge size (not the user's font scale) so two-letter monograms like "DP" keep
+            // clear gold-ring padding at 1.5x; two letters are set a little smaller than one.
+            val density = LocalDensity.current
+            val px = size.value * (if (initials.length >= 2) 0.30f else 0.38f)
+            BasicText(
+                initials,
+                style = Dz.title.copy(fontSize = with(density) { (px * density.density).toSp() }, color = Dz.Cream, letterSpacing = if (initials.length >= 2) (-0.3).sp else 0.sp),
+                maxLines = 1, softWrap = false,
+            )
         }
         if (pinned) {
             Box(Modifier.align(Alignment.BottomEnd).size(15.dp).clip(CircleShape).background(Dz.Paper).border(1.dp, Dz.Gold, CircleShape), contentAlignment = Alignment.Center) {

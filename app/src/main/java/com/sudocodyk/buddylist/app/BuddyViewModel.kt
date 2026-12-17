@@ -57,6 +57,9 @@ import com.sudocodyk.buddylist.domain.SmsThread
 import com.sudocodyk.buddylist.domain.UnifiedTranscript
 import com.sudocodyk.buddylist.platform.sms.SmsEvents
 import com.sudocodyk.buddylist.platform.sms.SmsRepository
+import com.sudocodyk.buddylist.platform.sms.MmsDownloader
+import com.sudocodyk.buddylist.domain.SmsPaging
+import com.sudocodyk.buddylist.domain.MmsPdu
 import android.database.ContentObserver
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -175,6 +178,13 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
     var contactsPermission by mutableStateOf(sms.canReadContacts()); private set
     var smsThreads by mutableStateOf<List<SmsThread>>(emptyList()); private set
     val smsMessages = mutableStateMapOf<Long, List<SmsMessage>>()
+    /** How many of the newest messages are loaded per SMS thread (grows with "Load earlier messages"). */
+    private val smsLimit = HashMap<Long, Int>()
+    val smsHasMore = mutableStateMapOf<Long, Boolean>()
+    val smsLoadingOlder = mutableStateMapOf<Long, Boolean>()
+    private var lastSmsMaintenance = 0L
+    /** Shows MMS pictures (content://mms/part/...) even when iMessage isn't signed on. */
+    val localImageLoader: ImageLoader by lazy { ImageLoader.Builder(getApplication()).crossfade(true).build() }
     /** Optimistic outgoing SMS per conversation key until the provider row shows up. */
     val smsPending = mutableStateMapOf<String, List<SmsMessage>>()
     var phoneContacts by mutableStateOf<List<Contact>>(emptyList()); private set
@@ -382,13 +392,23 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
         smsRefreshJob?.cancel()
         smsRefreshJob = viewModelScope.launch {
             delay(120)
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastSmsMaintenance > 30_000) {
+                lastSmsMaintenance = nowMs
+                withContext(Dispatchers.IO) {
+                    // Texts stuck "Sending..." with no sent report become retryable failures, and picture
+                    // messages that couldn't download earlier are tried again.
+                    runCatching { sms.recoverStaleOutbox() }
+                    runCatching { MmsDownloader.retryPending(getApplication()) }
+                }
+            }
             val threads = withContext(Dispatchers.IO) { sms.threads() }
             smsThreads = threads
             activeKey?.let { k -> conversation(k)?.smsThreadId?.let { loadSms(it) } }
             // Drop optimistic rows that now exist in the provider.
             for (k in smsPending.keys.toList()) {
                 val tid = conversation(k)?.smsThreadId ?: continue
-                val stored = smsMessages[tid] ?: withContext(Dispatchers.IO) { sms.messages(tid) }.also { smsMessages[tid] = it }
+                val stored = smsMessages[tid] ?: withContext(Dispatchers.IO) { sms.messages(tid, smsLimit[tid] ?: SmsPaging.FIRST_PAGE) }.also { smsMessages[tid] = it.messages; smsHasMore[tid] = it.hasMore }.messages
                 smsPending[k] = UnifiedTranscript.stillPending(smsPending[k].orEmpty(), stored)
             }
         }
@@ -396,8 +416,44 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
 
     private fun loadSms(threadId: Long) {
         viewModelScope.launch {
-            smsMessages[threadId] = withContext(Dispatchers.IO) { sms.messages(threadId) }
+            val page = withContext(Dispatchers.IO) { sms.messages(threadId, smsLimit[threadId] ?: SmsPaging.FIRST_PAGE) }
+            smsMessages[threadId] = page.messages
+            smsHasMore[threadId] = page.hasMore
         }
+    }
+
+    /** "Load earlier messages" for a long SMS/MMS thread (no 300-message ceiling). */
+    fun loadOlderSms(threadId: Long) {
+        if (smsLoadingOlder[threadId] == true || smsHasMore[threadId] != true) return
+        smsLoadingOlder[threadId] = true
+        val next = SmsPaging.nextLimit(smsLimit[threadId] ?: SmsPaging.FIRST_PAGE)
+        smsLimit[threadId] = next
+        viewModelScope.launch {
+            try {
+                val page = withContext(Dispatchers.IO) { sms.messages(threadId, next) }
+                smsMessages[threadId] = page.messages
+                smsHasMore[threadId] = page.hasMore
+            } finally {
+                smsLoadingOlder[threadId] = false
+            }
+        }
+    }
+
+    /** Older history for a conversation on both channels. */
+    fun loadOlderUnified(key: String) {
+        val conv = conversation(key)
+        conv?.imessageGuid?.let { g -> if (hasMoreHistory[g] == true) loadHistory(g, older = true) }
+        conv?.smsThreadId?.let { loadOlderSms(it) }
+    }
+
+    fun hasOlder(key: String): Boolean {
+        val conv = conversation(key) ?: return false
+        return (conv.imessageGuid?.let { hasMoreHistory[it] } == true) || (conv.smsThreadId?.let { smsHasMore[it] } == true)
+    }
+
+    fun loadingOlder(key: String): Boolean {
+        val conv = conversation(key) ?: return false
+        return (conv.imessageGuid?.let { loadingHistory[it] } == true) || (conv.smsThreadId?.let { smsLoadingOlder[it] } == true)
     }
 
     init {
@@ -486,6 +542,11 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
         val url = BlueBubblesClient.normalizeUrl(creds.serverUrl)
         if (url == null) {
             dialog = AimDialog("Sign On Error", "Please enter your BlueBubbles server address (for example https://example.ngrok.app or http://192.168.1.20:1234).")
+            return
+        }
+        BlueBubblesClient.validate(url)?.let { msg ->
+            // http:// to a public host would send the password in the clear: refuse before any request.
+            dialog = AimDialog("Use https://", msg)
             return
         }
         if (creds.password.isBlank()) {
@@ -972,6 +1033,7 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
     }
 
     fun openAttachment(att: Attachment) {
+        if (att.guid.startsWith("content://")) { openMmsPart(att); return }
         val c = client ?: return
         val ctx = getApplication<Application>()
         viewModelScope.launch {
@@ -987,6 +1049,34 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
                 throw e
             } catch (e: Exception) {
                 dialog = AimDialog("File Transfer", "Couldn't open ${att.displayName}: ${e.message}")
+            }
+        }
+    }
+
+    /** Opens a picture/file from an MMS: copied into our cache and shared through our FileProvider. */
+    private fun openMmsPart(att: Attachment) {
+        val ctx = getApplication<Application>()
+        viewModelScope.launch {
+            try {
+                val partId = att.guid.substringAfterLast('/')
+                val ext = MmsPdu.extensionFor(att.mimeType ?: "")
+                val name = (att.transferName?.substringAfterLast('/')?.replace(Regex("[^A-Za-z0-9._ -]"), "_")?.takeIf { it.isNotBlank() } ?: "mms-$partId$ext")
+                val f = File(ctx.cacheDir, "attachments/mms/$partId/$name")
+                withContext(Dispatchers.IO) {
+                    if (!f.exists() || f.length() == 0L) {
+                        f.parentFile?.mkdirs()
+                        ctx.contentResolver.openInputStream(android.net.Uri.parse(att.guid))?.use { input -> f.outputStream().use { input.copyTo(it) } }
+                            ?: throw IllegalStateException("The picture isn't on this phone anymore.")
+                    }
+                }
+                val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", f)
+                val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, att.mimeType ?: "*/*")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                ctx.startActivity(Intent.createChooser(intent, "Open " + att.displayName).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                dialog = AimDialog("Picture Message", "Couldn't open this picture: " + (e.message ?: ""))
             }
         }
     }

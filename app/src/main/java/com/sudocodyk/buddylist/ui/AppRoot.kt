@@ -135,7 +135,12 @@ fun AppRoot(vm: BuddyViewModel) {
                     val title = vm.titleFor(key)
                     val lines = remember(msgs, myName, title) {
                         Transcript.build(msgs, myName) { addr ->
-                            if (conv?.isGroup == true && guid != null) vm.screenNameFor(guid, addr) else title
+                            when {
+                                conv?.isGroup == true && guid != null -> vm.screenNameFor(guid, addr)
+                                // Group text (MMS): name each sender from contacts.
+                                conv?.isGroup == true -> addr?.let { a -> vm.contactName(a) ?: com.sudocodyk.buddylist.domain.BuddyLogic.prettyAddress(a) } ?: "Unknown"
+                                else -> title
+                            }
                         }
                     }
                     val away = vm.local.activeAway
@@ -155,8 +160,8 @@ fun AppRoot(vm: BuddyViewModel) {
                             statusNote = if (ParkStatus.isAvailable(away)) null else away?.label,
                             typing = guid != null && vm.typing.containsKey(guid),
                             showTimestamps = vm.local.settings.timestamps,
-                            loading = guid != null && vm.loadingHistory[guid] == true,
-                            hasMore = guid != null && vm.hasMoreHistory[guid] == true,
+                            loading = vm.loadingOlder(key),
+                            hasMore = vm.hasOlder(key),
                         ),
                         ChatActions(
                             onBack = vm::goHome,
@@ -165,12 +170,12 @@ fun AppRoot(vm: BuddyViewModel) {
                             onChannel = { ch -> vm.chooseChannel(key, ch) },
                             onTogglePin = { vm.togglePin(key) },
                             onRetry = { m -> vm.retryUnified(key, m) },
-                            onLoadOlder = { guid?.let { vm.loadHistory(it, older = true) } },
+                            onLoadOlder = { vm.loadOlderUnified(key) },
                             onAttachment = vm::openAttachment,
                             onPickImage = if (guid != null) ({ imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }) else null,
                         ),
-                        imageLoader = vm.imageLoader,
-                        imageUrl = { a -> vm.client?.attachmentUrl(a.guid, width = 480) },
+                        imageLoader = vm.imageLoader ?: vm.localImageLoader,
+                        imageUrl = { a -> if (a.guid.startsWith("content://")) a.guid else vm.client?.attachmentUrl(a.guid, width = 480) },
                     )
                     BackHandler { vm.goHome() }
                 }

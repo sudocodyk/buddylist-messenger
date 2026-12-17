@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <cache-path name="attachments" path="attachments/" />
+    <!-- Incoming MMS PDUs written by the platform MMS service, and our M-NotifyResp.ind replies -->
+    <cache-path name="mms" path="mms/" />
 </paths>

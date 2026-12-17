@@ -1,11 +1,38 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- BlueBubbles servers are often reached over plain http on a home LAN (e.g. http://192.168.1.20:1234),
-     so cleartext is allowed. ngrok / Cloudflare / zrok URLs use normal HTTPS. -->
+<!--
+  Network security for Buddy List.
+
+  * Only the system certificate store is trusted (no user-installed CAs). Self-signed BlueBubbles
+    servers are handled only by the explicit in-app "Trust self-signed certificate" switch.
+  * Android's network security config can only list exact host names / IP addresses, not IP ranges,
+    so it cannot say "cleartext only for 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 100.64.0.0/10".
+    Home BlueBubbles servers are usually reached by a raw LAN IP (http://192.168.1.20:1234), so the
+    base config has to permit cleartext. The real rule is enforced in code, on every request:
+    ServerUrlPolicy + the OkHttp network interceptor in BlueBubblesClient refuse plain http:// to any
+    host that isn't loopback / private LAN / link-local / Tailscale / a local name, and Setup refuses
+    to sign on to such an address.
+  * Known public tunnel domains (ngrok, Cloudflare, zrok, ...) are pinned to https-only here as well,
+    so the platform itself blocks cleartext to them.
+-->
 <network-security-config>
     <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />
-            <certificates src="user" />
         </trust-anchors>
     </base-config>
+
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">ngrok.io</domain>
+        <domain includeSubdomains="true">ngrok.app</domain>
+        <domain includeSubdomains="true">ngrok-free.app</domain>
+        <domain includeSubdomains="true">ngrok.dev</domain>
+        <domain includeSubdomains="true">ngrok-free.dev</domain>
+        <domain includeSubdomains="true">trycloudflare.com</domain>
+        <domain includeSubdomains="true">zrok.io</domain>
+        <domain includeSubdomains="true">loca.lt</domain>
+        <domain includeSubdomains="true">serveo.net</domain>
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </domain-config>
 </network-security-config>

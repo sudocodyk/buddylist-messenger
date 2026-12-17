@@ -245,15 +245,15 @@ fun SectionHeader(title: String, count: String, collapsed: Boolean, onToggle: ()
 
 @Composable
 fun BuddyRow(row: HomeRow, now: Long, selected: Boolean, onClick: () -> Unit, trailing: (@Composable () -> Unit)?) {
+    val big = LocalDensity.current.fontScale > 1.2f
     Row(
         Modifier.fillMaxWidth().background(if (selected) Dz.Selected else Dz.Cream).clickable(onClick = onClick)
-            .heightIn(min = 44.dp).padding(start = 12.dp, end = 10.dp, top = 3.dp, bottom = 3.dp),
+            .heightIn(min = if (big) 38.dp else 44.dp).padding(start = 12.dp, end = 10.dp, top = if (big) 1.dp else 3.dp, bottom = if (big) 1.dp else 3.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        BuddyBadge(row.title, 34.dp, pinned = row.isPinned, group = row.conversation?.isGroup == true)
+        BuddyBadge(row.title, if (big) 32.dp else 34.dp, pinned = row.isPinned, group = row.conversation?.isGroup == true)
         Spacer(Modifier.width(10.dp))
         val pv = row.preview.replace('\n', ' ').ifBlank { if (row.conversation == null) "Tap to say hi" else "" }
-        val big = LocalDensity.current.fontScale > 1.2f
         if (big) {
             Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                 BasicText(row.title, style = Dz.bodyBold.copy(fontSize = 15.5.sp, color = if (row.unread > 0) Dz.Navy else Dz.Ink), maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -269,8 +269,21 @@ fun BuddyRow(row: HomeRow, now: Long, selected: Boolean, onClick: () -> Unit, tr
             }
         }
         Spacer(Modifier.width(8.dp))
-        Column(horizontalAlignment = Alignment.End) {
-            val t = rowTime(row.lastActivity, now)
+        val t = rowTime(row.lastActivity, now)
+        if (big) {
+            // 1.5x: time and channel share one line and the row is a little shorter, so the first
+            // Recent Chats row fits fully under its heading instead of being hidden as a cut-off row.
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (row.unread > 0) {
+                    Box(Modifier.clip(RoundedCornerShape(50)).background(Dz.Burgundy).padding(horizontal = 6.dp)) {
+                        BasicText("${row.unread}", style = Dz.bodyBold.copy(fontSize = 11.sp, color = Dz.Cream), maxLines = 1, softWrap = false)
+                    }
+                    Spacer(Modifier.width(4.dp))
+                }
+                if (t.isNotEmpty()) BasicText(t, style = Dz.tiny, maxLines = 1, softWrap = false)
+                primaryChannel(row)?.let { Spacer(Modifier.width(5.dp)); ChannelPill(it) }
+            }
+        } else Column(horizontalAlignment = Alignment.End) {
             if (t.isNotEmpty()) BasicText(t, style = Dz.tiny, maxLines = 1, softWrap = false)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (row.unread > 0) {

@@ -85,7 +85,12 @@
             </intent-filter>
         </receiver>
 
-        <!-- Sent / failed status for outgoing SMS -->
+        <!-- Result of downloading an MMS through the platform MMS service -->
+        <receiver
+            android:name=".platform.sms.MmsDownloadedReceiver"
+            android:exported="false" />
+
+        <!-- Sent / delivered / failed status for outgoing SMS -->
         <receiver
             android:name=".platform.sms.SmsStatusReceiver"
             android:exported="false" />

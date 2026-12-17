@@ -49,7 +49,9 @@ object BuddyLogic {
         val t = a.trim()
         if (t.contains('@')) return t.lowercase()
         val digits = t.filter { it.isDigit() }
-        return if (digits.length > 10) digits.takeLast(10) else digits
+        if (digits.isEmpty()) return ""
+        // Same rules as AddressKey: only +1 numbers collapse to 10 digits; other countries keep their code.
+        return AddressKey.phoneKey(t, digits)
     }
 
     fun prettyAddress(a: String): String {

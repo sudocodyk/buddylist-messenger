@@ -83,7 +83,10 @@ data class ChatUi(
     val loading: Boolean = false,
     val hasMore: Boolean = false,
     val unavailableReason: String? = null,
-)
+) {
+    /** Only the newest delivered outgoing SMS shows "Delivered", like a phone's Messages app. */
+    val lastDeliveredSmsKey: String? by lazy(LazyThreadSafetyMode.NONE) { lines.lastOrNull { it is TranscriptLine.Im && it.fromMe && it.message.dateDelivered != null && channelByGuid[it.message.guid] == Channel.SMS }?.key }
+}
 
 class ChatActions(
     val onBack: () -> Unit = {},
@@ -102,7 +105,8 @@ class ChatActions(
 fun ChatWindow(ui: ChatUi, actions: ChatActions, imageLoader: ImageLoader? = null, imageUrl: (Attachment) -> String? = { null }) {
     var field by remember(ui.key) { mutableStateOf(TextFieldValue(ui.draft, TextRange(ui.draft.length))) }
     val listState = rememberLazyListState()
-    LaunchedEffect(ui.key, ui.lines.size) { if (ui.lines.isNotEmpty()) listState.scrollToItem(ui.lines.size) }
+    // Follow new messages at the bottom, but stay put when earlier messages are loaded above.
+    LaunchedEffect(ui.key, ui.lines.lastOrNull()?.key) { if (ui.lines.isNotEmpty()) listState.scrollToItem(ui.lines.size + if (ui.hasMore) 1 else 0) }
 
     fun send() {
         val t = field.text
@@ -163,7 +167,11 @@ fun ChatWindow(ui: ChatUi, actions: ChatActions, imageLoader: ImageLoader? = nul
             }
             LazyColumn(Modifier.fillMaxSize().padding(horizontal = 10.dp).snapBottomEdge(listState), state = listState) {
                 if (ui.hasMore) item(key = "older") {
-                    BasicText("Load older messages", Modifier.fillMaxWidth().clickable(onClick = actions.onLoadOlder).padding(8.dp), style = Dz.small.copy(color = Dz.Navy, textAlign = TextAlign.Center))
+                    BasicText(
+                        if (ui.loading) "Loading earlier messages..." else "Load earlier messages",
+                        Modifier.fillMaxWidth().clickable(enabled = !ui.loading, onClick = actions.onLoadOlder).padding(8.dp),
+                        style = Dz.small.copy(color = Dz.Navy, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center),
+                    )
                 }
                 items(ui.lines, key = { it.key }) { line -> TranscriptRow(line, ui, actions, imageLoader, imageUrl) }
                 item(key = "end") { Spacer(Modifier.size(6.dp)) }
@@ -276,6 +284,9 @@ private fun TranscriptRow(line: TranscriptLine, ui: ChatUi, actions: ChatActions
                 }
                 when (line.message.localState) {
                     Message.LocalState.SENDING -> BasicText("Sending...", style = Dz.tiny)
+                    Message.LocalState.CONFIRMED -> if (line.fromMe && ch == Channel.SMS && line.message.dateDelivered != null && line.key == ui.lastDeliveredSmsKey) {
+                        BasicText("Delivered", style = Dz.tiny)
+                    }
                     Message.LocalState.FAILED -> BasicText(
                         "Not sent. Tap to try again.", Modifier.clickable { actions.onRetry(line.message) },
                         style = Dz.small.copy(color = Dz.Burgundy, fontWeight = FontWeight.SemiBold),

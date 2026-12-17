@@ -26,6 +26,7 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLException
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
+import com.sudocodyk.buddylist.domain.ServerUrlPolicy
 
 /** Everything that can go wrong talking to the server, phrased for AIM-style error dialogs. */
 sealed class BbError(message: String) : Exception(message) {
@@ -36,7 +37,12 @@ sealed class BbError(message: String) : Exception(message) {
     class NotBlueBubbles : BbError("The server answered, but it doesn't look like a BlueBubbles server.")
     class Tls(cause: String) : BbError(cause)
     class Server(val code: Int, msg: String) : BbError(msg)
+    /** Plain http:// to a server on the public internet (the password would travel in the clear). */
+    class Insecure : BbError(ServerUrlPolicy.HTTPS_REQUIRED)
 }
+
+/** Thrown by the network guard when a request would send the password over cleartext to a public host. */
+class CleartextBlockedException(host: String) : IOException("Blocked plain http:// to public host $host: " + ServerUrlPolicy.HTTPS_REQUIRED)
 
 /**
  * Thin REST client for the BlueBubbles Server API v1.
@@ -49,6 +55,11 @@ class BlueBubblesClient(
     private val password: String,
     trustSelfSigned: Boolean,
 ) {
+    init {
+        // Never build a client that would send the password in the clear to a public host.
+        if (validate(baseUrl) != null) throw BbError.Insecure()
+    }
+
     val http: OkHttpClient = buildHttpClient(trustSelfSigned)
     private val sendHttp: OkHttpClient = http.newBuilder().readTimeout(150, TimeUnit.SECONDS).build()
 
@@ -60,8 +71,9 @@ class BlueBubblesClient(
             var s = raw.trim().trimEnd('/')
             if (s.isEmpty()) return null
             if (!s.startsWith("http://", true) && !s.startsWith("https://", true)) {
-                val looksLocal = Regex("^(localhost|\\d{1,3}(\\.\\d{1,3}){3})(:\\d+)?(/.*)?$").matches(s)
-                s = (if (looksLocal) "http://" else "https://") + s
+                // No scheme typed: plain http only for home-network / Tailscale addresses, https for everything else.
+                val host = hostOf(s)
+                s = (if (host != null && ServerUrlPolicy.isLocalHost(host)) "http://" else "https://") + s
             }
             s = s.replace(Regex("/api/v1/?$", RegexOption.IGNORE_CASE), "")
             val url = s.toHttpUrlOrNull() ?: return null
@@ -69,8 +81,32 @@ class BlueBubblesClient(
             return url
         }
 
+        /** The host part of a scheme-less address ("192.168.1.5:1234/x" -> "192.168.1.5", "[fd7a::1]:1234" -> "fd7a::1"). */
+        internal fun hostOf(noScheme: String): String? {
+            val authority = noScheme.substringBefore('/').substringBefore('?').substringBefore('#').substringAfterLast('@')
+            if (authority.isEmpty()) return null
+            if (authority.startsWith("[")) return authority.substringAfter('[').substringBefore(']').takeIf { it.isNotEmpty() }
+            return authority.substringBefore(':').takeIf { it.isNotEmpty() }
+        }
+
+        /** null when [url] is safe to sign on to; otherwise the message to show (http:// to a public host). */
+        fun validate(url: HttpUrl): String? = ServerUrlPolicy.cleartextError(url.scheme, url.host)
+
+        /** Same check for a raw address typed in Setup. */
+        fun validate(raw: String): String? {
+            val url = normalizeUrl(raw) ?: return "That server address doesn't look right."
+            return validate(url)
+        }
+
         fun buildHttpClient(trustSelfSigned: Boolean): OkHttpClient {
             val b = OkHttpClient.Builder()
+                // Checked on every network hop (including redirects, image loads and the Socket.IO
+                // connection): plain http only ever goes to a home-network / Tailscale address.
+                .addNetworkInterceptor { chain ->
+                    val u = chain.request().url
+                    if (!u.isHttps && !ServerUrlPolicy.allowsCleartext(u.host)) throw CleartextBlockedException(u.host)
+                    chain.proceed(chain.request())
+                }
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(45, TimeUnit.SECONDS)
                 .writeTimeout(60, TimeUnit.SECONDS)
@@ -131,6 +167,8 @@ class BlueBubblesClient(
             throw BbError.Unreachable("The server at ${baseUrl.host} refused the connection. Is the BlueBubbles server running?")
         } catch (e: SocketTimeoutException) {
             throw BbError.Unreachable("The server at ${baseUrl.host} didn't respond in time.")
+        } catch (e: CleartextBlockedException) {
+            throw BbError.Insecure()
         } catch (e: SSLException) {
             throw BbError.Tls("A secure connection couldn't be made (${e.message ?: "TLS error"}). If your server uses a self-signed certificate, turn on \"Trust self-signed certificate\".")
         } catch (e: IOException) {

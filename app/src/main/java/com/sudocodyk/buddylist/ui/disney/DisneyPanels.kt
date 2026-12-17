@@ -176,10 +176,11 @@ fun ParkStatusSheet(current: AwayMessage?, saved: List<AwayMessage>, onPick: (Aw
         val parkState = rememberLazyListState()
         LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false).snapBottomEdge(parkState), state = parkState) {
             item {
-            Row(Modifier.fillMaxWidth().background(Dz.Paper).padding(start = 12.dp, end = 8.dp, top = 6.dp), verticalAlignment = Alignment.Bottom) {
+            Row(Modifier.fillMaxWidth().background(Dz.Paper).padding(start = 12.dp, end = 8.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                // Note centred against Goofy (he keeps standing on the gold floor line).
                 BasicText(
                     "Only you see this. It's never sent to your buddies.",
-                    Modifier.weight(1f).padding(bottom = 8.dp, end = 8.dp), style = Dz.small.copy(color = Dz.Navy),
+                    Modifier.weight(1f).padding(end = 8.dp), style = Dz.small.copy(color = Dz.Navy),
                 )
                 StandingGoofy(58.dp)
             }
@@ -315,6 +316,14 @@ fun SetupScreen(ui: SetupUi, actions: SetupActions) {
             item { SetupPart(Part.MIDDLE) {
                 BasicText("Server address", style = Dz.tiny.copy(color = Dz.Navy, fontWeight = FontWeight.SemiBold))
                 DzField(ui.serverUrl, actions.onServerUrl, "https://your-server.ngrok.app", keyboardType = KeyboardType.Uri)
+                val insecure = ui.serverUrl.isNotBlank() && com.sudocodyk.buddylist.data.BlueBubblesClient.validate(ui.serverUrl) == com.sudocodyk.buddylist.domain.ServerUrlPolicy.HTTPS_REQUIRED
+                if (insecure) {
+                    Spacer(Modifier.size(4.dp))
+                    BasicText(
+                        "Plain http:// only works for servers on your home network or Tailscale. Use this server's https:// address.",
+                        style = Dz.small.copy(color = Dz.Burgundy, fontWeight = FontWeight.SemiBold),
+                    )
+                }
                 Spacer(Modifier.size(6.dp))
             } }
             item { SetupPart(Part.MIDDLE) {

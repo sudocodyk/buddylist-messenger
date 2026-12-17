@@ -34,6 +34,11 @@ class RealtimeClient(
 
     fun connect() {
         if (socket != null) return
+        // Same rule as the REST client: the handshake carries the password, so no cleartext to public hosts.
+        if (com.sudocodyk.buddylist.domain.ServerUrlPolicy.cleartextError(baseUrl.scheme, baseUrl.host) != null) {
+            listener.onDisconnected(com.sudocodyk.buddylist.domain.ServerUrlPolicy.HTTPS_REQUIRED)
+            return
+        }
         val opts = IO.Options.builder()
             .setQuery("password=" + URLEncoder.encode(password, "UTF-8"))
             .setTransports(arrayOf(WebSocket.NAME, Polling.NAME))

@@ -10,6 +10,17 @@ data class SmsThread(
     val date: Long,
     val unread: Int = 0,
     val lastFromMe: Boolean = false,
+    /** Everyone in the thread except this phone, when known (MMS). More than one means a group text. */
+    val recipients: List<String> = emptyList(),
+) {
+    val isGroup: Boolean get() = recipients.distinctBy { AddressKey.of(it) }.size > 1
+}
+
+/** A picture / video / file inside an MMS, stored in the Telephony MMS provider (content://mms/part/<id>). */
+data class SmsAttachment(
+    val uri: String,
+    val mimeType: String,
+    val name: String?,
 )
 
 /** One Android SMS row. type follows Telephony.Sms.MESSAGE_TYPE_* (1 inbox, 2 sent, 4 outbox, 5 failed, 6 queued). */
@@ -20,10 +31,17 @@ data class SmsMessage(
     val body: String,
     val date: Long,
     val type: Int,
+    /** Telephony.Sms.STATUS (delivery report): -1 none, 0 delivered, 32 pending, 64 failed. */
+    val status: Int = -1,
+    /** True for an MMS (picture / group message) row from Telephony.Mms. */
+    val isMms: Boolean = false,
+    val subject: String? = null,
+    val attachments: List<SmsAttachment> = emptyList(),
 ) {
     val isFromMe: Boolean get() = type != 1
     val failed: Boolean get() = type == 5
     val pending: Boolean get() = type == 4 || type == 6
+    val delivered: Boolean get() = isFromMe && !isMms && status == 0
 }
 
 /** A person (or group) Cody talks to, merged across iMessage (BlueBubbles) and Android SMS. */
@@ -49,6 +67,7 @@ data class Conversation(
 
 object ConversationMerge {
     fun groupKey(guid: String) = "bb:" + guid
+    fun smsGroupKey(threadId: Long) = "smsgroup:" + threadId
 
     /**
      * Merges BlueBubbles chats and SMS threads by normalised address. A 1:1 iMessage chat and an
@@ -90,6 +109,14 @@ object ConversationMerge {
             }
         }
         for (t in sms) {
+            if (t.isGroup) {
+                // Group text (MMS): its own conversation, never merged into a 1:1 person.
+                val k = smsGroupKey(t.threadId)
+                val names = t.recipients.map { a -> contactName(a)?.substringBefore(' ') ?: BuddyLogic.prettyAddress(a) }
+                val title = if (names.size <= 3) names.joinToString(", ") else names.take(2).joinToString(", ") + " & " + (names.size - 2) + " more"
+                byKey[k] = Conversation(k, title.ifBlank { "Group Text" }, null, null, t.threadId, t.date, t.snippet, t.unread, true)
+                continue
+            }
             val k = AddressKey.of(t.address)
             if (k.isEmpty()) continue
             val prev = byKey[k]

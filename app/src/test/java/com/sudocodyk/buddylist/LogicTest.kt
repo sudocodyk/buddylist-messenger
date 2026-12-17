@@ -8,7 +8,6 @@ import com.sudocodyk.buddylist.domain.BuddyLogic
 import com.sudocodyk.buddylist.domain.Emoticons
 import com.sudocodyk.buddylist.domain.LocalData
 import com.sudocodyk.buddylist.domain.Presence
-import com.sudocodyk.buddylist.domain.SectionKind
 import com.sudocodyk.buddylist.domain.Smiley
 import com.sudocodyk.buddylist.domain.TextPiece
 import com.sudocodyk.buddylist.domain.ThemeId
@@ -97,7 +96,7 @@ class LogicTest {
         assertEquals("42m", BuddyLogic.idleLabel(42))
     }
 
-    @Test fun buddyListSections() {
+    @Test fun buddiesFromChats() {
         val now = 1_765_650_000_000L + 60_000
         val chat = BbJson.chat(JSONObject(chatJson))!!
         val group = BbJson.chat(JSONObject("""{"guid":"iMessage;+;chat9","style":43,"displayName":"Band",
@@ -109,13 +108,7 @@ class LogicTest {
         assertEquals("xXJenXx", jen.screenName)
         assertEquals("Jenny Smith", jen.realName)
         assertEquals(Presence.ONLINE, jen.presence)
-        val sections = BuddyLogic.onlineSections(buddies, local)
-        val fam = sections.first { it.key == "Family" }
-        assertEquals("Family (1/1)", fam.header)
-        assertEquals("Buddies (0/0)", sections.first { it.key == "Buddies" }.header)
-        assertTrue(sections.none { it.key == BuddyLogic.RECENT })
-        assertEquals(SectionKind.OFFLINE, sections.last().kind)
-        assertEquals("Offline (1)", sections.last().header) // the quiet group chat
+        assertEquals("Family", jen.group)
         assertEquals("Band", buddies.first { it.isGroupChat }.screenName)
     }
 

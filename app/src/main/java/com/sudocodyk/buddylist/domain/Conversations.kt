@@ -1,0 +1,196 @@
+package com.sudocodyk.buddylist.domain
+
+import com.sudocodyk.buddylist.data.Chat
+
+/** An Android SMS thread as read from Telephony.Sms. */
+data class SmsThread(
+    val threadId: Long,
+    val address: String,
+    val snippet: String,
+    val date: Long,
+    val unread: Int = 0,
+    val lastFromMe: Boolean = false,
+)
+
+/** One Android SMS row. type follows Telephony.Sms.MESSAGE_TYPE_* (1 inbox, 2 sent, 4 outbox, 5 failed, 6 queued). */
+data class SmsMessage(
+    val id: Long,
+    val threadId: Long,
+    val address: String,
+    val body: String,
+    val date: Long,
+    val type: Int,
+) {
+    val isFromMe: Boolean get() = type != 1
+    val failed: Boolean get() = type == 5
+    val pending: Boolean get() = type == 4 || type == 6
+}
+
+/** A person (or group) Cody talks to, merged across iMessage (BlueBubbles) and Android SMS. */
+data class Conversation(
+    /** Address key for 1:1 conversations, "bb:<guid>" for iMessage groups. */
+    val key: String,
+    val title: String,
+    /** Best address to reach this person (null for groups). */
+    val address: String?,
+    val imessageGuid: String?,
+    val smsThreadId: Long?,
+    val lastActivity: Long,
+    val preview: String,
+    val unread: Int,
+    val isGroup: Boolean,
+) {
+    val channels: Set<Channel>
+        get() = buildSet {
+            if (imessageGuid != null) add(Channel.IMESSAGE)
+            if (smsThreadId != null) add(Channel.SMS)
+        }
+}
+
+object ConversationMerge {
+    fun groupKey(guid: String) = "bb:" + guid
+
+    /**
+     * Merges BlueBubbles chats and SMS threads by normalised address. A 1:1 iMessage chat and an
+     * SMS thread with the same number become one conversation with both channels.
+     */
+    fun merge(
+        chats: Collection<Chat>,
+        sms: Collection<SmsThread>,
+        contactName: (String) -> String?,
+        bbUnread: Map<String, Int> = emptyMap(),
+        bbPreview: (Chat) -> String = { it.lastMessage?.cleanText.orEmpty() },
+    ): List<Conversation> {
+        val byKey = LinkedHashMap<String, Conversation>()
+        for (c in chats) {
+            if (c.isArchived) continue
+            if (c.isGroup) {
+                val k = groupKey(c.guid)
+                val names = c.participants.map { p -> contactName(p.address)?.substringBefore(' ') ?: BuddyLogic.prettyAddress(p.address) }
+                val title = c.displayName?.takeIf { it.isNotBlank() } ?: when {
+                    names.isEmpty() -> "Group Chat"
+                    names.size <= 3 -> names.joinToString(", ")
+                    else -> names.take(2).joinToString(", ") + " & ${names.size - 2} more"
+                }
+                byKey[k] = Conversation(k, title, null, c.guid, null, c.lastActivity, bbPreview(c), bbUnread[c.guid] ?: 0, true)
+                continue
+            }
+            val addr = c.participants.firstOrNull()?.address ?: c.chatIdentifier ?: c.guid.substringAfterLast(';')
+            val k = AddressKey.of(addr)
+            if (k.isEmpty()) continue
+            val prev = byKey[k]
+            if (prev == null || c.lastActivity > prev.lastActivity) {
+                byKey[k] = Conversation(
+                    key = k, title = contactName(addr) ?: BuddyLogic.prettyAddress(addr), address = addr,
+                    imessageGuid = c.guid, smsThreadId = null, lastActivity = c.lastActivity, preview = bbPreview(c),
+                    unread = (bbUnread[c.guid] ?: 0) + (prev?.unread ?: 0), isGroup = false,
+                )
+            } else {
+                byKey[k] = prev.copy(unread = prev.unread + (bbUnread[c.guid] ?: 0))
+            }
+        }
+        for (t in sms) {
+            val k = AddressKey.of(t.address)
+            if (k.isEmpty()) continue
+            val prev = byKey[k]
+            byKey[k] = if (prev == null) {
+                Conversation(k, contactName(t.address) ?: BuddyLogic.prettyAddress(t.address), t.address, null, t.threadId, t.date, t.snippet, t.unread, false)
+            } else {
+                val newer = t.date > prev.lastActivity
+                prev.copy(
+                    smsThreadId = t.threadId,
+                    lastActivity = maxOf(prev.lastActivity, t.date),
+                    preview = if (newer) t.snippet else prev.preview,
+                    unread = prev.unread + t.unread,
+                    // Prefer the phone number as the reach address when iMessage used an email.
+                    address = if (prev.address?.contains('@') == true) t.address else prev.address,
+                )
+            }
+        }
+        return byKey.values.sortedByDescending { it.lastActivity }
+    }
+}
+
+/** A row on the Buddy List home screen. */
+data class HomeRow(
+    val rowKey: String,
+    val title: String,
+    val address: String?,
+    val conversation: Conversation?,
+    val saved: SavedBuddy?,
+    val preview: String,
+    val lastActivity: Long,
+    val unread: Int,
+) {
+    val isPinned: Boolean get() = saved != null
+    val channels: Set<Channel> get() = conversation?.channels?.takeIf { it.isNotEmpty() } ?: setOfNotNull(saved?.channel)
+}
+
+/** What the Buddy List home shows: Cody's saved buddies, then a small capped list of recent chats. */
+data class BuddyHome(
+    val myBuddies: List<HomeRow>,
+    val recent: List<HomeRow>,
+    /** Conversations left out of Recent Chats because of the cap (reachable from Add Buddy search). */
+    val moreRecent: Int,
+) {
+    val rowCount: Int get() = myBuddies.size + recent.size
+}
+
+object BuddyHomeBuilder {
+    const val RECENT_CAP = 10
+
+    /**
+     * Builds the home screen. Inputs are ONLY the saved book and real conversations; the phonebook is
+     * never an input, so contacts can never be dumped into the Buddy List. Recent Chats is capped.
+     */
+    fun build(book: BuddyBook, conversations: List<Conversation>, cap: Int = RECENT_CAP): BuddyHome {
+        val convByKey = conversations.associateBy { it.key }
+        val savedKeys = HashSet<String>()
+        val mine = book.sorted.map { s ->
+            val k = s.key
+            savedKeys += k
+            val c = convByKey[k]
+            HomeRow(
+                rowKey = k,
+                title = s.displayName.ifBlank { c?.title ?: BuddyLogic.prettyAddress(s.address) },
+                address = s.address,
+                conversation = c,
+                saved = s,
+                preview = c?.preview.orEmpty(),
+                lastActivity = c?.lastActivity ?: 0L,
+                unread = c?.unread ?: 0,
+            )
+        }
+        val others = conversations.filter { it.key !in savedKeys && it.lastActivity > 0 }.sortedByDescending { it.lastActivity }
+        val c = cap.coerceIn(0, RECENT_CAP)
+        val recent = others.take(c).map { conv ->
+            HomeRow(conv.key, conv.title, conv.address, conv, null, conv.preview, conv.lastActivity, conv.unread)
+        }
+        return BuddyHome(mine, recent, (others.size - recent.size).coerceAtLeast(0))
+    }
+}
+
+/** Picks which network a message goes out on. */
+object ChannelPolicy {
+    fun available(conversation: Conversation?, address: String?, imessageReady: Boolean, smsReady: Boolean): List<Channel> = buildList {
+        val addr = address ?: conversation?.address
+        val isGroup = conversation?.isGroup == true
+        if (imessageReady && (conversation?.imessageGuid != null || (!isGroup && AddressKey.looksLikeAddress(addr)))) add(Channel.IMESSAGE)
+        if (smsReady && !isGroup && AddressKey.isPhone(addr)) add(Channel.SMS)
+    }
+
+    fun preferred(
+        conversation: Conversation?,
+        saved: SavedBuddy?,
+        address: String?,
+        imessageReady: Boolean,
+        smsReady: Boolean,
+    ): Channel? {
+        val options = available(conversation, address, imessageReady, smsReady)
+        if (options.isEmpty()) return null
+        saved?.channel?.let { if (it in options) return it }
+        if (conversation?.imessageGuid != null && Channel.IMESSAGE in options) return Channel.IMESSAGE
+        if (Channel.SMS in options) return Channel.SMS
+        return options.first()
+    }
+}

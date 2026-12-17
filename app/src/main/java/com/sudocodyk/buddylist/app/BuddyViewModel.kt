@@ -38,6 +38,26 @@ import com.sudocodyk.buddylist.domain.SendMethod
 import com.sudocodyk.buddylist.domain.Settings
 import com.sudocodyk.buddylist.platform.Notifier
 import com.sudocodyk.buddylist.platform.Sounds
+import com.sudocodyk.buddylist.data.BuddyBookStore
+import com.sudocodyk.buddylist.domain.AddressKey
+import com.sudocodyk.buddylist.domain.AwayPolicy
+import com.sudocodyk.buddylist.domain.BuddyBook
+import com.sudocodyk.buddylist.domain.BuddyBookOps
+import com.sudocodyk.buddylist.domain.BuddyHome
+import com.sudocodyk.buddylist.domain.BuddyHomeBuilder
+import com.sudocodyk.buddylist.domain.BuddySearch
+import com.sudocodyk.buddylist.domain.Channel
+import com.sudocodyk.buddylist.domain.ChannelPolicy
+import com.sudocodyk.buddylist.domain.Conversation
+import com.sudocodyk.buddylist.domain.ConversationMerge
+import com.sudocodyk.buddylist.domain.SearchHit
+import com.sudocodyk.buddylist.domain.SmsMessage
+import com.sudocodyk.buddylist.domain.SmsRoleState
+import com.sudocodyk.buddylist.domain.SmsThread
+import com.sudocodyk.buddylist.domain.UnifiedTranscript
+import com.sudocodyk.buddylist.platform.sms.SmsEvents
+import com.sudocodyk.buddylist.platform.sms.SmsRepository
+import android.database.ContentObserver
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -53,6 +73,8 @@ import org.json.JSONObject
 import java.io.File
 
 enum class Screen { SIGN_ON, MAIN }
+/** Disney Edition navigation: the Buddy List, one conversation, or Setup. */
+enum class Route { HOME, CHAT, SETUP }
 enum class SignOnStage(val label: String) { CONNECTING("Connecting..."), VERIFYING("Verifying password..."), STARTING("Starting services...") }
 enum class ConnState { OFFLINE, LIVE, POLLING, LOST }
 
@@ -80,7 +102,8 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
     val notifier = Notifier(app)
 
     // ---- UI state -------------------------------------------------------------------------
-    var screen by mutableStateOf(Screen.SIGN_ON); private set
+    // The Buddy List is always available (SMS works without BlueBubbles); signing on to iMessage is optional.
+    var screen by mutableStateOf(Screen.MAIN); private set
     var creds by mutableStateOf(secure.load())
     val canSavePassword: Boolean get() = secure.available
     var signOnStage by mutableStateOf<SignOnStage?>(null); private set
@@ -132,14 +155,268 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
     val myScreenName: String
         get() = local.profile.screenName.ifBlank { "Me" }
 
+    // ---- Disney Edition: saved Buddy List, Android SMS and the unified conversation list ---------
+    var route by mutableStateOf(Route.HOME); private set
+    /** The open conversation's key (address key, or "bb:<guid>" for iMessage groups). */
+    var activeKey by mutableStateOf<String?>(null); private set
+    var addBuddyQuery by mutableStateOf<String?>(null); private set
+    var showStatusPicker by mutableStateOf(false)
+    /** Set when a flow needs the system "default SMS app" prompt; the UI launches it and clears this. */
+    var wantSmsRole by mutableStateOf(false)
+    var wantPermissions by mutableStateOf(false)
+
+    private val bookStore = BuddyBookStore(File(app.filesDir, BuddyBookStore.FILE_NAME))
+    /** Cody's saved buddies. Only Pin / Unpin / Rename / Reorder change it; sign-on and refreshes never do. */
+    var book by mutableStateOf(bookStore.load()); private set
+
+    val sms = SmsRepository(app)
+    var smsRole by mutableStateOf(sms.roleState()); private set
+    var smsPermissions by mutableStateOf(sms.canRead() && sms.canSend()); private set
+    var contactsPermission by mutableStateOf(sms.canReadContacts()); private set
+    var smsThreads by mutableStateOf<List<SmsThread>>(emptyList()); private set
+    val smsMessages = mutableStateMapOf<Long, List<SmsMessage>>()
+    /** Optimistic outgoing SMS per conversation key until the provider row shows up. */
+    val smsPending = mutableStateMapOf<String, List<SmsMessage>>()
+    var phoneContacts by mutableStateOf<List<Contact>>(emptyList()); private set
+    private var phoneIndex: Map<String, String> = emptyMap()
+    private var smsObserver: ContentObserver? = null
+    private var smsRefreshJob: Job? = null
+    /** People opened from search / share intents that don't have a conversation yet: key -> (address, name). */
+    val adhoc = mutableStateMapOf<String, Pair<String, String?>>()
+    /** Channel Cody picked in a conversation this session. */
+    val channelChoice = mutableStateMapOf<String, Channel>()
+    /** BlueBubbles "new:<address>" window key for a conversation that has no iMessage chat yet. */
+    private val bbPending = HashMap<String, String>()
+
+    val imessageReady: Boolean get() = connection != ConnState.OFFLINE
+    val smsReady: Boolean get() = smsRole != SmsRoleState.UNAVAILABLE
+
+    val conversations: List<Conversation> by derivedStateOf {
+        ConversationMerge.merge(chats.values, smsThreads, ::contactName, unread) { previewOf(it) }
+    }
+
+    val home: BuddyHome by derivedStateOf { BuddyHomeBuilder.build(book, conversations) }
+
+    fun conversation(key: String?): Conversation? = key?.let { k -> conversations.firstOrNull { it.key == k } }
+
+    fun addressFor(key: String): String? = conversation(key)?.address ?: book.buddies.firstOrNull { it.key == key }?.address ?: adhoc[key]?.first
+
+    fun titleFor(key: String): String {
+        book.buddies.firstOrNull { it.key == key }?.displayName?.takeIf { it.isNotBlank() }?.let { return it }
+        conversation(key)?.let { return it.title }
+        adhoc[key]?.let { (a, n) -> return n?.takeIf { it.isNotBlank() } ?: contactName(a) ?: BuddyLogic.prettyAddress(a) }
+        return BuddyLogic.prettyAddress(key)
+    }
+
+    private fun updateBook(f: (BuddyBook) -> BuddyBook) {
+        val n = f(book)
+        if (n == book) return
+        book = n
+        try { bookStore.save(n) } catch (e: Exception) {
+            dialog = AimDialog("Buddy List", "Couldn't save your Buddy List: ${e.message ?: "storage error"}")
+        }
+    }
+
+    fun channelsFor(key: String): List<Channel> = ChannelPolicy.available(conversation(key), addressFor(key), imessageReady, smsReady)
+
+    fun channelFor(key: String): Channel? {
+        val options = channelsFor(key)
+        channelChoice[key]?.let { if (it in options) return it }
+        return ChannelPolicy.preferred(conversation(key), book.buddies.firstOrNull { it.key == key }, addressFor(key), imessageReady, smsReady)
+    }
+
+    fun chooseChannel(key: String, channel: Channel) {
+        channelChoice[key] = channel
+        if (book.buddies.any { it.key == key }) addressFor(key)?.let { a -> updateBook { BuddyBookOps.setChannel(it, a, channel) } }
+    }
+
+    // Pin / unpin ----------------------------------------------------------------------------------
+    fun isPinned(key: String) = book.buddies.any { it.key == key }
+
+    fun pin(key: String) {
+        val conv = conversation(key)
+        if (conv?.isGroup == true) { dialog = AimDialog("Pin Buddy", "Group chats stay in Recent Chats for now.", AimDialog.Kind.INFO); return }
+        val address = addressFor(key) ?: return
+        val name = adhoc[key]?.second?.takeIf { it.isNotBlank() } ?: conv?.title ?: contactName(address) ?: BuddyLogic.prettyAddress(address)
+        val ch = channelFor(key) ?: if (AddressKey.isPhone(address)) Channel.SMS else Channel.IMESSAGE
+        updateBook { BuddyBookOps.pin(it, address, name, ch, System.currentTimeMillis()) }
+    }
+
+    fun pinHit(hit: SearchHit) {
+        val ch = when {
+            !AddressKey.isPhone(hit.address) -> Channel.IMESSAGE
+            hit.conversationKey?.let { conversation(it)?.imessageGuid } != null && imessageReady -> Channel.IMESSAGE
+            smsReady -> Channel.SMS
+            else -> Channel.IMESSAGE
+        }
+        updateBook { BuddyBookOps.pin(it, hit.address, hit.name, ch, System.currentTimeMillis()) }
+    }
+
+    fun unpin(key: String) { addressFor(key)?.let { a -> updateBook { BuddyBookOps.unpin(it, a) } } }
+    fun togglePin(key: String) = if (isPinned(key)) unpin(key) else pin(key)
+    fun moveBuddy(key: String, delta: Int) { addressFor(key)?.let { a -> updateBook { BuddyBookOps.move(it, a, delta) } } }
+    fun renameBuddy(key: String, name: String) { addressFor(key)?.let { a -> updateBook { BuddyBookOps.rename(it, a, name) } } }
+
+    // Navigation -----------------------------------------------------------------------------------
+    fun openAddBuddy(prefill: String = "") { addBuddyQuery = prefill }
+    fun updateAddBuddyQuery(q: String) { addBuddyQuery = q }
+    fun closeAddBuddy() { addBuddyQuery = null }
+    fun openSetup() { addBuddyQuery = null; route = Route.SETUP; refreshSmsState() }
+    fun goHome() {
+        closeAllWindows()
+        activeKey = null
+        route = Route.HOME
+    }
+
+    fun searchHits(query: String): List<SearchHit> = BuddySearch.search(query, contacts + phoneContacts, conversations, book)
+
+    fun openConversation(key: String) {
+        addBuddyQuery = null
+        showStatusPicker = false
+        activeKey = key
+        route = Route.CHAT
+        val conv = conversation(key)
+        conv?.imessageGuid?.let { g -> if (client != null) openWindow(g) }
+        conv?.smsThreadId?.let { t -> loadSms(t); viewModelScope.launch(Dispatchers.IO) { sms.markRead(t) } }
+        notifier.clearConversation(key)
+        pendingShare?.let { drafts[key] = it; pendingShare = null }
+    }
+
+    fun openAddress(address: String, name: String?) {
+        val k = AddressKey.of(address)
+        if (k.isEmpty()) return
+        if (conversation(k) == null && book.buddies.none { it.key == k }) adhoc[k] = address.trim() to name
+        openConversation(k)
+    }
+
+    fun messageHit(hit: SearchHit) = openAddress(hit.address, hit.name)
+
+    /** The merged iMessage + SMS transcript for a conversation. */
+    fun unifiedMessages(key: String): List<Message> {
+        val conv = conversation(key)
+        val bbKey = conv?.imessageGuid ?: bbPending[key]
+        val bb = bbKey?.let { messages[it] }.orEmpty()
+        val smsList = conv?.smsThreadId?.let { smsMessages[it] }.orEmpty()
+        return UnifiedTranscript.merge(bb, smsList, smsPending[key].orEmpty(), key)
+    }
+
+    // Sending --------------------------------------------------------------------------------------
+    fun sendUnified(key: String, raw: String, channel: Channel) {
+        val text = AwayPolicy.outgoingText(raw, local.activeAway)
+        if (text.isBlank()) return
+        drafts.remove(key)
+        when (channel) {
+            Channel.IMESSAGE -> {
+                if (client == null) { dialog = AimDialog("iMessage", "iMessage is off. Sign on in Setup, or switch this message to SMS.", AimDialog.Kind.INFO); return }
+                val conv = conversation(key)
+                val guid = conv?.imessageGuid ?: run {
+                    val address = addressFor(key) ?: return
+                    super_openAddress(address)
+                    activeWindow?.also { bbPending[key] = it }
+                } ?: return
+                send(guid, text)
+            }
+            Channel.SMS -> sendSms(key, text)
+        }
+    }
+
+    private fun super_openAddress(address: String) = openBbAddress(address)
+
+    private fun sendSms(key: String, text: String) {
+        val address = addressFor(key)
+        if (address == null || !AddressKey.isPhone(address)) {
+            dialog = AimDialog("SMS", "SMS needs a phone number.", AimDialog.Kind.INFO); return
+        }
+        if (!sms.canSend()) {
+            dialog = AimDialog(
+                "Texting Setup", "To send texts, make Buddy List your default SMS app (or allow SMS access).", AimDialog.Kind.QUESTION,
+                listOf("Set as Default SMS App" to { dialog = null; wantSmsRole = true }, "Not now" to { dialog = null }),
+            )
+            return
+        }
+        val temp = SmsMessage(-System.nanoTime(), -1, address, text, System.currentTimeMillis(), 4)
+        smsPending[key] = smsPending[key].orEmpty() + temp
+        play(Sounds.Fx.IM_SEND)
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { sms.send(address, text) }
+                delay(500)
+                refreshSms()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                smsPending[key] = smsPending[key].orEmpty().map { if (it.id == temp.id) it.copy(type = 5) else it }
+                dialog = AimDialog("Message Not Sent", "Your text to ${titleFor(key)} could not be sent.\n\n${e.message ?: ""}".trim())
+            }
+        }
+    }
+
+    fun retryUnified(key: String, failed: Message) {
+        if (failed.guid.startsWith(UnifiedTranscript.SMS_PREFIX)) {
+            val id = failed.guid.removePrefix(UnifiedTranscript.SMS_PREFIX).toLongOrNull()
+            smsPending[key] = smsPending[key].orEmpty().filterNot { it.id == id }
+            sendSms(key, failed.text ?: return)
+        } else {
+            val guid = failed.chatGuid ?: conversation(key)?.imessageGuid ?: return
+            retry(guid, failed)
+        }
+    }
+
+    // Android SMS sync -----------------------------------------------------------------------------
+    fun refreshSmsState() {
+        smsRole = sms.roleState()
+        smsPermissions = sms.canRead() && sms.canSend()
+        contactsPermission = sms.canReadContacts()
+        if (sms.canRead() && smsObserver == null) smsObserver = sms.observe { refreshSms() }
+        refreshSms()
+        if (contactsPermission && phoneContacts.isEmpty()) {
+            viewModelScope.launch {
+                val list = withContext(Dispatchers.IO) { sms.phoneContacts() }
+                phoneContacts = list
+                phoneIndex = buildContactIndex(list)
+            }
+        }
+    }
+
+    fun refreshSms() {
+        smsRefreshJob?.cancel()
+        smsRefreshJob = viewModelScope.launch {
+            delay(120)
+            val threads = withContext(Dispatchers.IO) { sms.threads() }
+            smsThreads = threads
+            activeKey?.let { k -> conversation(k)?.smsThreadId?.let { loadSms(it) } }
+            // Drop optimistic rows that now exist in the provider.
+            for (k in smsPending.keys.toList()) {
+                val tid = conversation(k)?.smsThreadId ?: continue
+                val stored = smsMessages[tid] ?: withContext(Dispatchers.IO) { sms.messages(tid) }.also { smsMessages[tid] = it }
+                smsPending[k] = UnifiedTranscript.stillPending(smsPending[k].orEmpty(), stored)
+            }
+        }
+    }
+
+    private fun loadSms(threadId: Long) {
+        viewModelScope.launch {
+            smsMessages[threadId] = withContext(Dispatchers.IO) { sms.messages(threadId) }
+        }
+    }
+
     init {
         buddyApp.onForeground = { viewModelScope.launch { onAppForeground() } }
+        if (!book.migratedLegacy) updateBook { BuddyBookOps.migrateLegacy(it, local.assignments, local.aliases, System.currentTimeMillis()) }
+        refreshSmsState()
+        viewModelScope.launch { SmsEvents.changed.collect { refreshSms() } }
+        viewModelScope.launch {
+            SmsEvents.incoming.collect { inc ->
+                check(AwayPolicy.autoReply(inc.body, local.activeAway) == null)
+                if (buddyApp.isForeground) play(Sounds.Fx.IM_RECEIVE)
+            }
+        }
         if (creds.autoLogin && creds.password.isNotBlank() && creds.serverUrl.isNotBlank()) signOn()
     }
 
     // ---- helpers ----------------------------------------------------------------------------
     fun contactName(address: String?): String? =
-        address?.let { contactIndex[BuddyLogic.normalizeAddress(it)] }
+        address?.let { val k = BuddyLogic.normalizeAddress(it); contactIndex[k] ?: phoneIndex[k] }
 
     fun buddyFor(chatGuid: String): Buddy? = buddies.firstOrNull { it.chatGuid == chatGuid }
 
@@ -253,7 +530,7 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
                 startRealtime()
                 startLoops()
                 launch { refineRecentIncoming(c, chatList) }
-                pendingOpen?.let { pendingOpen = null; if (chats.containsKey(it)) openWindow(it) }
+                pendingOpen?.let { pendingOpen = null; if (chats.containsKey(it)) handleIntent(Intent().putExtra(Notifier.EXTRA_CHAT, it)) }
             } catch (e: CancellationException) {
                 signOnStage = null
                 throw e
@@ -286,7 +563,8 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
         client = null
         resetSession()
         connection = ConnState.OFFLINE
-        screen = Screen.SIGN_ON
+        bbPending.clear()
+        // Stay on the Buddy List: saved buddies and SMS keep working without iMessage.
         if (!creds.savePassword) creds = creds.copy(password = "")
         // Don't auto-login straight back in after an explicit sign off in this session.
     }
@@ -421,7 +699,8 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
     }
 
     private fun onAppForeground() {
-        if (screen != Screen.MAIN) return
+        refreshSmsState()
+        if (client == null) return
         activeWindow?.let { unread[it] = 0; notifier.clear(it) }
         if (realtime?.isConnected != true) {
             realtime?.disconnect(); startRealtime()
@@ -537,7 +816,8 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
         if (chatGuid.startsWith(NEW_CHAT_PREFIX) && messages[chatGuid] == null) messages[chatGuid] = emptyList()
     }
 
-    fun openAddress(address: String) {
+    /** BlueBubbles: open (or start) the iMessage chat for an address. */
+    fun openBbAddress(address: String) {
         val norm = BuddyLogic.normalizeAddress(address)
         val existing = chats.values.firstOrNull { !it.isGroup && it.participants.any { p -> BuddyLogic.normalizeAddress(p.address) == norm } }
         if (existing != null) { openWindow(existing.guid); return }
@@ -723,14 +1003,14 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
 
     fun addGroup(name: String): Boolean {
         val n = name.trim()
-        if (n.isEmpty() || n in local.groups || n == BuddyLogic.RECENT || n == BuddyLogic.OFFLINE || n == BuddyLogic.CHAT_ROOMS) return false
+        if (n.isEmpty() || n in local.groups || n == BuddyLogic.RECENT || n == BuddyLogic.CHAT_ROOMS) return false
         updateLocal { it.copy(groups = it.groups + n) }
         return true
     }
 
     fun renameGroup(old: String, new: String): Boolean {
         val n = new.trim()
-        if (n.isEmpty() || n == old || n in local.groups || n == BuddyLogic.RECENT || n == BuddyLogic.OFFLINE || n == BuddyLogic.CHAT_ROOMS) return false
+        if (n.isEmpty() || n == old || n in local.groups || n == BuddyLogic.RECENT || n == BuddyLogic.CHAT_ROOMS) return false
         updateLocal { d ->
             d.copy(
                 groups = d.groups.map { if (it == old) n else it },
@@ -781,11 +1061,42 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
     }
 
     fun handleIntent(intent: Intent?) {
-        val guid = intent?.getStringExtra(Notifier.EXTRA_CHAT) ?: return
-        if (screen == Screen.MAIN) openWindow(guid) else pendingOpen = guid
+        if (intent == null) return
+        intent.getStringExtra(Notifier.EXTRA_CONVO)?.let { key -> openConversation(key); return }
+        intent.getStringExtra(Notifier.EXTRA_CHAT)?.let { guid ->
+            val chat = chats[guid]
+            if (chat == null) { pendingOpen = guid; return }
+            val key = if (chat.isGroup) ConversationMerge.groupKey(guid) else AddressKey.of(chat.participants.firstOrNull()?.address ?: chat.chatIdentifier)
+            openConversation(key)
+            return
+        }
+        // sms:, smsto:, mms:, mmsto: from other apps (SEND / SENDTO / VIEW).
+        val data = intent.data
+        val scheme = data?.scheme?.lowercase()
+        if (scheme in setOf("sms", "smsto", "mms", "mmsto")) {
+            val raw = data.toString()
+            val recipients = AddressKey.stripScheme(raw).split(',', ';').map { it.trim() }.filter { it.isNotEmpty() }
+            val body = intent.getStringExtra("sms_body") ?: intent.getStringExtra(Intent.EXTRA_TEXT)
+                ?: raw.substringAfter("?body=", "").takeIf { it.isNotEmpty() }?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+            val first = recipients.firstOrNull()
+            if (first != null) {
+                openAddress(first, null)
+                if (!body.isNullOrBlank()) drafts[AddressKey.of(first)] = body
+            } else {
+                openAddBuddy("")
+            }
+            return
+        }
+        if (intent.action == Intent.ACTION_SEND) {
+            intent.getStringExtra(Intent.EXTRA_TEXT)?.let { shared -> openAddBuddy(""); pendingShare = shared }
+        }
     }
 
+    /** Text shared into Buddy List; becomes the draft of whichever conversation Cody picks next. */
+    var pendingShare: String? = null
+
     override fun onCleared() {
+        sms.unobserve(smsObserver)
         realtime?.disconnect()
         sounds.release()
         buddyApp.onForeground = null

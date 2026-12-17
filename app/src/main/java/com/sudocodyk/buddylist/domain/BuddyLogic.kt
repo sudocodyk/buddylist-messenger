@@ -19,19 +19,6 @@ data class Buddy(
     val preview: String,
 )
 
-enum class SectionKind { GROUP, CHAT_ROOMS, OFFLINE }
-
-data class BuddySection(
-    val key: String,
-    val title: String,
-    val kind: SectionKind,
-    val members: List<Buddy>,
-    val online: Int,
-    val total: Int,
-) {
-    val header: String get() = if (kind == SectionKind.OFFLINE) "$title ($total)" else "$title ($online/$total)"
-}
-
 /**
  * iMessage has no presence, so we derive AIM-style presence from activity:
  *  - Online  = the buddy messaged you within [Settings.onlineMinutes]
@@ -41,7 +28,6 @@ data class BuddySection(
 object BuddyLogic {
     const val RECENT = "Recent Buddies"
     const val CHAT_ROOMS = "Chat Rooms"
-    const val OFFLINE = "Offline"
 
     fun presence(lastIncoming: Long?, now: Long, onlineMinutes: Int, awayHours: Int): Presence {
         if (lastIncoming == null || lastIncoming <= 0) return Presence.OFFLINE
@@ -131,39 +117,10 @@ object BuddyLogic {
         )
     }
 
-    private val onlineOrder = compareBy<Buddy>({ it.presence.ordinal }, { it.screenName.lowercase() })
-
-    /** The "Online" tab: each group shows who's on, then Chat Rooms, then everyone Offline. */
-    fun onlineSections(buddies: List<Buddy>, local: LocalData): List<BuddySection> {
-        val out = ArrayList<BuddySection>()
-        for (g in local.groups + RECENT) {
-            val all = buddies.filter { !it.isGroupChat && it.group == g }
-            if (g == RECENT && all.isEmpty()) continue
-            val on = all.filter { it.presence != Presence.OFFLINE }.sortedWith(onlineOrder)
-            out += BuddySection(g, g, SectionKind.GROUP, on, on.size, all.size)
-        }
-        val rooms = buddies.filter { it.isGroupChat }
-        if (rooms.isNotEmpty()) {
-            val active = rooms.filter { it.presence != Presence.OFFLINE }.sortedByDescending { it.lastActivity }
-            out += BuddySection(CHAT_ROOMS, CHAT_ROOMS, SectionKind.CHAT_ROOMS, active, active.size, rooms.size)
-        }
-        val off = buddies.filter { it.presence == Presence.OFFLINE }.sortedByDescending { it.lastActivity }
-        out += BuddySection(OFFLINE, OFFLINE, SectionKind.OFFLINE, off, 0, off.size)
-        return out
-    }
-
-    /** The "List Setup" tab: every buddy in its group regardless of presence. */
-    fun setupSections(buddies: List<Buddy>, local: LocalData): List<BuddySection> {
-        val out = ArrayList<BuddySection>()
-        for (g in local.groups + RECENT) {
-            val all = buddies.filter { !it.isGroupChat && it.group == g }.sortedByDescending { it.lastActivity }
-            if (g == RECENT && all.isEmpty()) continue
-            out += BuddySection(g, g, SectionKind.GROUP, all, all.count { it.presence != Presence.OFFLINE }, all.size)
-        }
-        val rooms = buddies.filter { it.isGroupChat }.sortedByDescending { it.lastActivity }
-        if (rooms.isNotEmpty()) out += BuddySection(CHAT_ROOMS, CHAT_ROOMS, SectionKind.CHAT_ROOMS, rooms, rooms.count { it.presence != Presence.OFFLINE }, rooms.size)
-        return out
-    }
+    // The old "Online" / "List Setup" section builders lived here. The Online one ended with an
+    // "Offline" group holding every chat the server returned (up to 1,000), which was the giant list
+    // at the bottom of the Buddy List. The home screen is now built by BuddyHomeBuilder: saved
+    // buddies plus at most 10 recent chats.
 
     /** True when new activity after a quiet spell should count as the buddy "signing on". */
     fun isSignOn(previousIncoming: Long?, newIncoming: Long, onlineMinutes: Int): Boolean =

@@ -1,5 +1,6 @@
 package com.sudocodyk.buddylist.ui
 
+import android.Manifest
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -19,276 +20,221 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalUriHandler
 import com.sudocodyk.buddylist.app.AimDialog
 import com.sudocodyk.buddylist.app.BuddyViewModel
-import com.sudocodyk.buddylist.app.Screen
+import com.sudocodyk.buddylist.app.ConnState
+import com.sudocodyk.buddylist.app.Route
 import com.sudocodyk.buddylist.domain.BuddyLogic
+import com.sudocodyk.buddylist.domain.ParkStatus
+import com.sudocodyk.buddylist.domain.SmsRole
 import com.sudocodyk.buddylist.domain.Transcript
-import com.sudocodyk.buddylist.ui.chrome.DialogIcon
-import com.sudocodyk.buddylist.ui.chrome.WinMessageBox
-import com.sudocodyk.buddylist.ui.chrome.WinTab
-import com.sudocodyk.buddylist.ui.theme.AimTheme
-import com.sudocodyk.buddylist.ui.theme.LocalWin
+import com.sudocodyk.buddylist.domain.UnifiedTranscript
+import com.sudocodyk.buddylist.platform.Sounds
+import com.sudocodyk.buddylist.ui.disney.AddBuddySheet
+import com.sudocodyk.buddylist.ui.disney.BuddyListHome
+import com.sudocodyk.buddylist.ui.disney.ChatActions
+import com.sudocodyk.buddylist.ui.disney.ChatUi
+import com.sudocodyk.buddylist.ui.disney.ChatWindow
+import com.sudocodyk.buddylist.ui.disney.Dz
+import com.sudocodyk.buddylist.ui.disney.DzDialog
+import com.sudocodyk.buddylist.ui.disney.HomeActions
+import com.sudocodyk.buddylist.ui.disney.HomeUi
+import com.sudocodyk.buddylist.ui.disney.ImessageStatus
+import com.sudocodyk.buddylist.ui.disney.ParkStatusSheet
+import com.sudocodyk.buddylist.ui.disney.SECTION_MINE
+import com.sudocodyk.buddylist.ui.disney.SECTION_RECENT
+import com.sudocodyk.buddylist.ui.disney.SetupActions
+import com.sudocodyk.buddylist.ui.disney.SetupScreen
+import com.sudocodyk.buddylist.ui.disney.SetupUi
+import com.sudocodyk.buddylist.ui.disney.SoundRow
 
-const val HELP_URL = "https://bluebubbles.app/install/"
-
-sealed class Panel {
-    data object Setup : Panel()
-    data object AwayPicker : Panel()
-    data class AwayEditor(val index: Int?) : Panel()
-    data class BuddyInfo(val chatGuid: String) : Panel()
-    data object Profile : Panel()
-    data object SendIm : Panel()
-    data object ChatRooms : Panel()
-    data class BuddyMenu(val chatGuid: String) : Panel()
-    data class GroupMenu(val name: String) : Panel()
-    data object AddGroup : Panel()
-    data class RenameGroup(val name: String) : Panel()
-}
-
+/** Disney Edition root: Buddy List, chat window, Setup, and the Add Buddy / Park Status sheets. */
 @Composable
 fun AppRoot(vm: BuddyViewModel) {
-    AimTheme(vm.local.settings.theme) {
-        val p = LocalWin.current
-        val uri = LocalUriHandler.current
-        var panel by remember { mutableStateOf<Panel?>(null) }
-        var notifPermitted by remember { mutableStateOf(vm.notifier.permitted()) }
-        var askedNotif by rememberSaveable { mutableStateOf(false) }
-        var pickTarget by remember { mutableStateOf<String?>(null) }
+    var notifPermitted by remember { mutableStateOf(vm.notifier.permitted()) }
+    var askedNotif by rememberSaveable { mutableStateOf(false) }
+    var soundTarget by rememberSaveable { mutableStateOf<String?>(null) }
 
-        val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { notifPermitted = vm.notifier.permitted() }
-        val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { u ->
-            val target = pickTarget
-            if (u != null && target != null) vm.sendImage(target, u)
-        }
-        var soundTarget by rememberSaveable { mutableStateOf<com.sudocodyk.buddylist.platform.Sounds.Fx?>(null) }
-        val soundPicker = rememberLauncherForActivityResult(AudioFilePicker()) { u ->
-            val target = soundTarget
-            if (u != null && target != null) vm.chooseSound(target, u)
-        }
-        fun requestNotifications() {
-            if (Build.VERSION.SDK_INT >= 33) notifLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
-        }
-        LaunchedEffect(vm.screen) {
-            if (vm.screen == Screen.MAIN && vm.local.settings.notifications && !notifPermitted && !askedNotif && Build.VERSION.SDK_INT >= 33) {
-                askedNotif = true
-                requestNotifications()
-            }
-            if (vm.screen != Screen.MAIN) panel = null
-        }
+    val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { vm.refreshSmsState() }
+    val roleLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        vm.refreshSmsState()
+        if (!vm.smsPermissions || !vm.contactsPermission) vm.wantPermissions = true
+    }
+    val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { notifPermitted = vm.notifier.permitted() }
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { u ->
+        val guid = vm.conversation(vm.activeKey)?.imessageGuid
+        if (u != null && guid != null) vm.sendImage(guid, u)
+    }
+    val soundPicker = rememberLauncherForActivityResult(AudioFilePicker()) { u ->
+        val fx = Sounds.Fx.entries.firstOrNull { it.name == soundTarget }
+        if (u != null && fx != null) vm.chooseSound(fx, u)
+    }
 
-        Box(Modifier.fillMaxSize().background(p.desktop).windowInsetsPadding(WindowInsets.safeDrawing)) {
-            when (vm.screen) {
-                Screen.SIGN_ON -> SignOnScreen(
-                    creds = vm.creds,
-                    onCreds = vm::updateCreds,
-                    stage = vm.signOnStage,
-                    canSavePassword = vm.canSavePassword,
-                    onSignOn = vm::signOn,
-                    onCancel = vm::cancelSignOn,
-                    onHelp = { runCatching { uri.openUri(HELP_URL) } },
-                )
-                Screen.MAIN -> {
-                    val local = vm.local
-                    val buddies = vm.buddies
-                    val online = remember(buddies, local) { BuddyLogic.onlineSections(buddies, local) }
-                    val setup = remember(buddies, local) { BuddyLogic.setupSections(buddies, local) }
-                    BuddyListScreen(
-                        myScreenName = vm.myScreenName,
-                        away = local.activeAway,
-                        onlineSections = online,
-                        setupSections = setup,
-                        collapsed = local.collapsed,
-                        connection = vm.connection,
-                        serverHost = vm.client?.baseUrl?.host ?: "",
-                        alert = vm.alert,
-                        actions = BuddyListActions(
-                            onOpen = vm::openWindow,
-                            onToggleGroup = vm::toggleCollapsed,
-                            onSendIm = { panel = Panel.SendIm },
-                            onChatRooms = { panel = Panel.ChatRooms },
-                            onInfo = { b -> if (b != null) panel = Panel.BuddyInfo(b.chatGuid) else vm.dialog = AimDialog("Buddy Info", "Select a buddy first, then press Info.", AimDialog.Kind.INFO) },
-                            onAway = { panel = Panel.AwayPicker },
-                            onBack = { vm.setAway(null) },
-                            onSetup = { panel = Panel.Setup },
-                            onProfile = { panel = Panel.Profile },
-                            onSignOff = vm::signOff,
-                            onBuddyMenu = { b -> panel = Panel.BuddyMenu(b.chatGuid) },
-                            onGroupMenu = { g -> panel = Panel.GroupMenu(g) },
-                            onAddGroup = { panel = Panel.AddGroup },
-                            onAbout = {
-                                vm.dialog = AimDialog(
-                                    "About Buddy List",
-                                    "Buddy List 1.0\n\nAn unofficial, fan-made recreation of the classic early-2000s instant messenger look, for your iMessage conversations via a BlueBubbles server.\n\nNot affiliated with AOL, Yahoo, Apple or BlueBubbles. All artwork and sounds are original.",
-                                    AimDialog.Kind.INFO,
-                                )
-                            },
-                            onHelp = { runCatching { uri.openUri(HELP_URL) } },
-                        ),
-                    )
+    LaunchedEffect(vm.wantSmsRole) {
+        if (vm.wantSmsRole) {
+            vm.wantSmsRole = false
+            val i = vm.sms.requestRoleIntent()
+            if (i != null) runCatching { roleLauncher.launch(i) }.onFailure { vm.wantPermissions = true } else vm.wantPermissions = true
+        }
+    }
+    LaunchedEffect(vm.wantPermissions) {
+        if (vm.wantPermissions) {
+            vm.wantPermissions = false
+            permLauncher.launch(arrayOf(Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS, Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_CONTACTS))
+        }
+    }
+    LaunchedEffect(Unit) {
+        if (vm.local.settings.notifications && !notifPermitted && !askedNotif && Build.VERSION.SDK_INT >= 33) {
+            askedNotif = true
+            notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
 
-                    val active = vm.activeWindow
-                    if (vm.imVisible && active != null) {
-                        val buddy = vm.buddyFor(active)
-                        val msgs = vm.messages[active].orEmpty()
-                        val myName = vm.myScreenName
-                        val lines = remember(msgs, myName, local.aliases, buddies) { Transcript.build(msgs, myName) { addr -> vm.screenNameFor(active, addr) } }
-                        val model = ImWindowModel(
-                            chatGuid = active,
-                            buddyName = buddy?.screenName ?: "Buddy",
-                            isGroup = buddy?.isGroupChat == true,
+    val imStatus = when {
+        vm.signOnStage != null -> ImessageStatus.CONNECTING
+        vm.connection == ConnState.LIVE -> ImessageStatus.LIVE
+        vm.connection == ConnState.POLLING -> ImessageStatus.POLLING
+        vm.connection == ConnState.LOST -> ImessageStatus.LOST
+        else -> ImessageStatus.OFF
+    }
+
+    Box(Modifier.fillMaxSize().background(Dz.NavyDeep).windowInsetsPadding(WindowInsets.safeDrawing)) {
+        when (vm.route) {
+            Route.HOME -> BuddyListHome(
+                HomeUi(
+                    myName = vm.myScreenName,
+                    status = vm.local.activeAway,
+                    home = vm.home,
+                    myCollapsed = SECTION_MINE in vm.local.collapsed,
+                    recentCollapsed = SECTION_RECENT in vm.local.collapsed,
+                    showSmsBanner = SmsRole.showBanner(vm.smsRole),
+                    imessage = imStatus,
+                    now = vm.now,
+                ),
+                HomeActions(
+                    onOpen = { vm.openConversation(it.rowKey) },
+                    onPin = { vm.pin(it.rowKey) },
+                    onUnpin = { vm.unpin(it.rowKey) },
+                    onMove = { r, d -> vm.moveBuddy(r.rowKey, d) },
+                    onToggleSection = vm::toggleCollapsed,
+                    onAddBuddy = { vm.openAddBuddy(it) },
+                    onStatus = { vm.showStatusPicker = true },
+                    onSetup = vm::openSetup,
+                    onSetDefaultSms = { vm.wantSmsRole = true },
+                ),
+            )
+            Route.CHAT -> {
+                val key = vm.activeKey
+                if (key == null) {
+                    LaunchedEffect(Unit) { vm.goHome() }
+                } else {
+                    val conv = vm.conversation(key)
+                    val guid = conv?.imessageGuid
+                    val msgs = vm.unifiedMessages(key)
+                    val myName = vm.myScreenName
+                    val title = vm.titleFor(key)
+                    val lines = remember(msgs, myName, title) {
+                        Transcript.build(msgs, myName) { addr ->
+                            if (conv?.isGroup == true && guid != null) vm.screenNameFor(guid, addr) else title
+                        }
+                    }
+                    val away = vm.local.activeAway
+                    ChatWindow(
+                        ChatUi(
+                            key = key,
+                            title = title,
+                            address = vm.addressFor(key),
+                            isPinned = vm.isPinned(key),
+                            isGroup = conv?.isGroup == true,
+                            channels = vm.channelsFor(key),
+                            channel = vm.channelFor(key),
                             lines = lines,
-                            typing = vm.typing.containsKey(active),
-                            lastReceived = vm.lastIncoming[active],
-                            hasMore = vm.hasMoreHistory[active] == true,
-                            loading = vm.loadingHistory[active] == true,
-                            tabs = vm.openWindows.map { g -> WinTab(g, vm.buddyFor(g)?.screenName ?: "IM", (vm.unread[g] ?: 0) > 0) },
-                            awayNotice = local.activeAway?.let { Transcript.expandAway(it.text, buddy?.screenName ?: "Buddy", vm.now) },
-                        )
-                        ImWindow(
-                            model = model,
+                            channelByGuid = msgs.associate { it.guid to UnifiedTranscript.channelOf(it) },
                             myName = myName,
-                            draft = vm.drafts[active] ?: "",
-                            textStyle = local.textStyle,
-                            showTimestamps = local.settings.timestamps,
-                            imageLoader = vm.imageLoader,
-                            imageUrl = { a -> vm.client?.attachmentUrl(a.guid, width = 480) },
-                            actions = ImActions(
-                                onSend = { t -> vm.send(active, t) },
-                                onDraft = { t -> vm.drafts[active] = t },
-                                onClose = { vm.closeWindow(active) },
-                                onMinimize = vm::minimizeIm,
-                                onSelectTab = vm::focusWindow,
-                                onCloseTab = vm::closeWindow,
-                                onCycle = vm::cycleWindow,
-                                onLoadOlder = { vm.loadHistory(active, older = true) },
-                                onInfo = { panel = Panel.BuddyInfo(active) },
-                                onAttachment = vm::openAttachment,
-                                onRetry = { m -> vm.retry(active, m) },
-                                onPickImage = {
-                                    pickTarget = active
-                                    imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                                },
-                                onTextStyle = vm::setTextStyle,
-                                onToggleTimestamps = { vm.updateSettings { it.copy(timestamps = !it.timestamps) } },
-                            ),
-                        )
-                    }
-                    BackHandler(enabled = vm.imVisible && active != null) { active?.let(vm::closeWindow) }
-
-                    when (val pnl = panel) {
-                        null -> {}
-                        Panel.Setup -> SetupWindow(
-                            settings = local.settings,
-                            onSettings = vm::updateSettings,
-                            groups = local.groups,
-                            onAddGroup = { panel = Panel.AddGroup },
-                            onGroupMenu = { panel = Panel.GroupMenu(it) },
-                            serverUrl = vm.creds.serverUrl,
-                            serverSummary = vm.serverInfo?.let { "BlueBubbles ${it.serverVersion ?: "?"} · macOS ${it.osVersion ?: "?"} · Private API ${if (it.privateApi) "on" else "off"}" } ?: "Server details unavailable",
-                            notificationsPermitted = notifPermitted,
-                            onRequestNotifications = { requestNotifications() },
-                            onTestConnection = vm::testConnection,
-                            onSignOff = { panel = null; vm.signOff() },
-                            onClose = { panel = null },
-                            customSounds = vm.customSounds,
-                            onPreviewSound = vm::previewSound,
-                            onChooseSound = { soundTarget = it; soundPicker.launch(AUDIO_MIME_TYPES) },
-                            onResetSound = vm::resetSound,
-                        )
-                        Panel.AwayPicker -> AwayPicker(
-                            messages = local.awayMessages,
-                            active = local.activeAway,
-                            onAway = { vm.setAway(it); panel = null },
-                            onBack = { vm.setAway(null); panel = null },
-                            onNew = { panel = Panel.AwayEditor(null) },
-                            onEdit = { panel = Panel.AwayEditor(it) },
-                            onDelete = { i -> vm.saveAwayMessages(local.awayMessages.filterIndexed { j, _ -> j != i }) },
-                            onDismiss = { panel = null },
-                        )
-                        is Panel.AwayEditor -> AwayEditor(
-                            initial = pnl.index?.let { local.awayMessages.getOrNull(it) },
-                            myName = vm.myScreenName,
-                            now = vm.now,
-                            onSave = { msg, goAway, keep ->
-                                val list = local.awayMessages.toMutableList()
-                                if (keep) { if (pnl.index != null && pnl.index in list.indices) list[pnl.index] = msg else list.add(msg) }
-                                vm.saveAwayMessages(list)
-                                if (goAway) vm.setAway(msg)
-                                panel = if (goAway) null else Panel.AwayPicker
-                            },
-                            onDismiss = { panel = Panel.AwayPicker },
-                        )
-                        is Panel.BuddyInfo -> {
-                            val b = vm.buddyFor(pnl.chatGuid)
-                            if (b == null) panel = null else BuddyInfoDialog(
-                                buddy = b,
-                                groups = local.groups,
-                                currentAlias = local.aliases[b.chatGuid],
-                                now = vm.now,
-                                onSave = { alias, group -> vm.setAlias(b.chatGuid, alias); if (!b.isGroupChat) vm.assignGroup(b.chatGuid, group); panel = null },
-                                onSendIm = { panel = null; vm.openWindow(b.chatGuid) },
-                                onDismiss = { panel = null },
-                            )
-                        }
-                        Panel.Profile -> ProfileDialog(local.profile.screenName, local.profile.profileText, { sn, t -> vm.setProfile(sn, t); panel = null }, { panel = null })
-                        Panel.SendIm -> {
-                            val targets = remember(buddies, vm.contacts) {
-                                val known = buddies.filter { !it.isGroupChat }.flatMap { it.addresses }.map(BuddyLogic::normalizeAddress).toSet()
-                                buddies.filter { !it.isGroupChat }.sortedByDescending { it.lastActivity }.map { ImTarget(it.screenName, it.realName, it.chatGuid, null) } +
-                                    vm.contacts.flatMap { c -> (c.phoneNumbers + c.emails).map { a -> ImTarget(c.displayName, BuddyLogic.prettyAddress(a), null, a) } }
-                                        .filter { BuddyLogic.normalizeAddress(it.address!!) !in known }
-                                        .sortedBy { it.label.lowercase() }
-                            }
-                            SendImDialog(targets, { t -> panel = null; if (t.chatGuid != null) vm.openWindow(t.chatGuid) else t.address?.let(vm::openAddress) }, { panel = null })
-                        }
-                        Panel.ChatRooms -> ChatRoomsDialog(buddies.filter { it.isGroupChat }.sortedByDescending { it.lastActivity }, { panel = null; vm.openWindow(it.chatGuid) }, { panel = null })
-                        is Panel.BuddyMenu -> {
-                            val b = vm.buddyFor(pnl.chatGuid)
-                            if (b == null) panel = null else ActionMenu(
-                                b.screenName,
-                                buildList {
-                                    add("Send Instant Message" to { vm.openWindow(b.chatGuid) })
-                                    add("Get Buddy Info / Rename..." to { panel = Panel.BuddyInfo(b.chatGuid) })
-                                    if (!b.isGroupChat) {
-                                        (local.groups + BuddyLogic.RECENT).filter { it != b.group }.forEach { g -> add("Move to $g" to { vm.assignGroup(b.chatGuid, g) }) }
-                                    }
-                                },
-                                onDismiss = { if (panel is Panel.BuddyMenu) panel = null },
-                            )
-                        }
-                        is Panel.GroupMenu -> ActionMenu(
-                            pnl.name,
-                            listOf(
-                                "Rename Group..." to { panel = Panel.RenameGroup(pnl.name) },
-                                "Move Up" to { vm.moveGroup(pnl.name, -1) },
-                                "Move Down" to { vm.moveGroup(pnl.name, 1) },
-                                "Delete Group (buddies go to Recent Buddies)" to { vm.deleteGroup(pnl.name) },
-                            ),
-                            onDismiss = { if (panel is Panel.GroupMenu) panel = null },
-                        )
-                        Panel.AddGroup -> PromptDialog("Add Group", "New group name:", "", { n ->
-                            if (vm.addGroup(n)) panel = null else vm.dialog = AimDialog("Add Group", "Please choose a different group name.", AimDialog.Kind.INFO)
-                        }, { panel = null })
-                        is Panel.RenameGroup -> PromptDialog("Rename Group", "Rename \"${pnl.name}\" to:", pnl.name, { n ->
-                            if (n.trim() == pnl.name || vm.renameGroup(pnl.name, n)) panel = null else vm.dialog = AimDialog("Rename Group", "Please choose a different group name.", AimDialog.Kind.INFO)
-                        }, { panel = null })
-                    }
-                    BackHandler(enabled = panel != null) { panel = null }
+                            draft = vm.drafts[key] ?: "",
+                            statusNote = if (ParkStatus.isAvailable(away)) null else away?.label,
+                            typing = guid != null && vm.typing.containsKey(guid),
+                            showTimestamps = vm.local.settings.timestamps,
+                            loading = guid != null && vm.loadingHistory[guid] == true,
+                            hasMore = guid != null && vm.hasMoreHistory[guid] == true,
+                        ),
+                        ChatActions(
+                            onBack = vm::goHome,
+                            onSend = { t -> vm.channelFor(key)?.let { ch -> vm.sendUnified(key, t, ch) } },
+                            onDraft = { t -> if (t.isEmpty()) vm.drafts.remove(key) else vm.drafts[key] = t },
+                            onChannel = { ch -> vm.chooseChannel(key, ch) },
+                            onTogglePin = { vm.togglePin(key) },
+                            onRetry = { m -> vm.retryUnified(key, m) },
+                            onLoadOlder = { guid?.let { vm.loadHistory(it, older = true) } },
+                            onAttachment = vm::openAttachment,
+                            onPickImage = if (guid != null) ({ imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }) else null,
+                        ),
+                        imageLoader = vm.imageLoader,
+                        imageUrl = { a -> vm.client?.attachmentUrl(a.guid, width = 480) },
+                    )
+                    BackHandler { vm.goHome() }
                 }
             }
-
-            vm.dialog?.let { d ->
-                WinMessageBox(
-                    title = d.title,
-                    message = d.message,
-                    icon = when (d.kind) { AimDialog.Kind.ERROR -> DialogIcon.ERROR; AimDialog.Kind.INFO -> DialogIcon.INFO; AimDialog.Kind.QUESTION -> DialogIcon.QUESTION },
-                    buttons = d.buttons.ifEmpty { listOf("OK" to { vm.dialog = null }) },
-                    onDismiss = { vm.dialog = null },
+            Route.SETUP -> {
+                val c = vm.creds
+                SetupScreen(
+                    SetupUi(
+                        smsRole = vm.smsRole,
+                        smsPermissions = vm.smsPermissions,
+                        contactsPermission = vm.contactsPermission,
+                        serverUrl = c.serverUrl,
+                        password = c.password,
+                        savePassword = c.savePassword,
+                        autoLogin = c.autoLogin,
+                        trustSelfSigned = c.trustSelfSigned,
+                        imessage = imStatus,
+                        serverSummary = vm.serverInfo?.let { "BlueBubbles ${it.serverVersion ?: "?"} · macOS ${it.osVersion ?: "?"}" }
+                            ?: vm.client?.baseUrl?.host,
+                        screenName = vm.myScreenName,
+                        sounds = vm.local.settings.sounds,
+                        notifications = vm.local.settings.notifications,
+                        soundRows = Sounds.Fx.entries.map { SoundRow(it.name, it.label, it in vm.customSounds) },
+                        buddyCount = vm.book.buddies.size,
+                    ),
+                    SetupActions(
+                        onBack = vm::goHome,
+                        onSetDefaultSms = { vm.wantSmsRole = true },
+                        onGrantPermissions = { vm.wantPermissions = true },
+                        onServerUrl = { u -> vm.updateCreds { it.copy(serverUrl = u) } },
+                        onPassword = { p -> vm.updateCreds { it.copy(password = p) } },
+                        onSavePassword = { vm.updateCreds { it.copy(savePassword = !it.savePassword) } },
+                        onAutoLogin = { vm.updateCreds { it.copy(autoLogin = !it.autoLogin) } },
+                        onTrustSelfSigned = { vm.updateCreds { it.copy(trustSelfSigned = !it.trustSelfSigned) } },
+                        onSignOn = vm::signOn,
+                        onSignOff = vm::signOff,
+                        onTest = vm::testConnection,
+                        onScreenName = { vm.setProfile(it, vm.local.profile.profileText) },
+                        onSounds = { vm.updateSettings { it.copy(sounds = !it.sounds) } },
+                        onNotifications = {
+                            vm.updateSettings { it.copy(notifications = !it.notifications) }
+                            if (!notifPermitted && Build.VERSION.SDK_INT >= 33) notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        },
+                        onPlaySound = { k -> Sounds.Fx.entries.firstOrNull { it.name == k }?.let(vm::previewSound) },
+                        onChooseSound = { k -> soundTarget = k; soundPicker.launch(AUDIO_MIME_TYPES) },
+                        onResetSound = { k -> Sounds.Fx.entries.firstOrNull { it.name == k }?.let(vm::resetSound) },
+                    ),
                 )
-                BackHandler { vm.dialog = null }
+                BackHandler { vm.goHome() }
             }
+        }
+
+        vm.addBuddyQuery?.let { q ->
+            val hits = remember(q, vm.conversations, vm.book, vm.contacts, vm.phoneContacts) { vm.searchHits(q) }
+            AddBuddySheet(q, hits, vm::updateAddBuddyQuery, vm::messageHit, vm::pinHit, vm::closeAddBuddy)
+            BackHandler { vm.closeAddBuddy() }
+        }
+        if (vm.showStatusPicker) {
+            ParkStatusSheet(vm.local.activeAway, vm.local.awayMessages, { vm.setAway(it); vm.showStatusPicker = false }, { vm.showStatusPicker = false })
+            BackHandler { vm.showStatusPicker = false }
+        }
+        vm.dialog?.let { d ->
+            DzDialog(d.title, d.message, d.buttons.ifEmpty { listOf("OK" to { vm.dialog = null }) }) { vm.dialog = null }
+            BackHandler { vm.dialog = null }
         }
     }
 }

@@ -122,6 +122,7 @@ fun ChatWindow(
     imageLoader: ImageLoader? = null,
     imageUrl: (Attachment) -> String? = { null },
     videoPosterUrl: (Attachment) -> String? = { null },
+    videoPosterDeferred: (Attachment) -> Boolean = { false },
 ) {
     var field by remember(ui.key) { mutableStateOf(TextFieldValue(ui.draft, TextRange(ui.draft.length))) }
     val listState = rememberLazyListState()
@@ -299,6 +300,7 @@ fun ChatWindow(
                                     imageLoader = imageLoader,
                                     imageUrl = imageUrl,
                                     videoPosterUrl = videoPosterUrl,
+                                    videoPosterDeferred = videoPosterDeferred,
                                     onAttachment = actions.onAttachment,
                                     onEnsureVideoPoster = actions.onEnsureVideoPoster,
                                     onRetry = actions.onRetry,
@@ -422,6 +424,7 @@ private fun MessageBubbleRow(
     imageLoader: ImageLoader?,
     imageUrl: (Attachment) -> String?,
     videoPosterUrl: (Attachment) -> String?,
+    videoPosterDeferred: (Attachment) -> Boolean,
     onAttachment: (Attachment) -> Unit,
     onEnsureVideoPoster: (Attachment) -> Unit,
     onRetry: (Message) -> Unit,
@@ -479,6 +482,7 @@ private fun MessageBubbleRow(
                             VideoAttachmentBubble(
                                 attachment = a,
                                 posterPath = posterPath,
+                                deferred = posterPath == null && videoPosterDeferred(a),
                                 imageLoader = imageLoader,
                                 onClick = { onAttachment(a) },
                             )
@@ -591,6 +595,7 @@ private fun TapbackBadgeCluster(
 private fun VideoAttachmentBubble(
     attachment: Attachment,
     posterPath: String?,
+    deferred: Boolean = false,
     imageLoader: ImageLoader?,
     onClick: () -> Unit,
 ) {
@@ -649,9 +654,17 @@ private fun VideoAttachmentBubble(
                 modifier = Modifier.weight(1f),
             )
             Spacer(Modifier.width(6.dp))
+            val sizeLabel = MediaPolicy.formatBytes(attachment.totalBytes)
             BasicText(
-                text = "VIDEO",
+                text = when {
+                    deferred && sizeLabel.isNotEmpty() -> "$sizeLabel · TAP TO LOAD"
+                    deferred -> "TAP TO LOAD"
+                    sizeLabel.isNotEmpty() && posterPath == null -> sizeLabel
+                    else -> "VIDEO"
+                },
                 style = Dz.tiny.copy(color = Color(0xFFE0E7FF), fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold),
+                maxLines = 1,
+                softWrap = false,
             )
         }
     }

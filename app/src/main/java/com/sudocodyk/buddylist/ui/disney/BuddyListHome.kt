@@ -119,6 +119,24 @@ fun BuddyListHome(ui: HomeUi, actions: HomeActions) {
     var selected by remember { mutableIntStateOf(0) }
     if (flatRows.isNotEmpty() && selected >= flatRows.size) selected = flatRows.lastIndex
     val listState = rememberLazyListState()
+    // Keep the arrow-key selection visible: map it to its LazyColumn index (headers included) and scroll to it.
+    LaunchedEffect(selected, flatRows, ui.myCollapsed, ui.recentCollapsed) {
+        if (flatRows.isEmpty()) return@LaunchedEffect
+        val mineVisible = if (ui.myCollapsed) 0 else ui.home.myBuddies.size
+        var target = if (selected < mineVisible) {
+            1 + selected // after the MY BUDDIES header
+        } else {
+            1 + mineVisible + (if (ui.home.recent.isNotEmpty()) 1 else 0) + (selected - mineVisible)
+        }
+        if (selected == 0) target = 0
+        val info = listState.layoutInfo
+        val item = info.visibleItemsInfo.firstOrNull { it.index == target }
+        val fullyVisible = item != null && item.offset >= info.viewportStartOffset &&
+            item.offset + item.size <= info.viewportEndOffset
+        if (!fullyVisible) {
+            listState.animateScrollToItem(target)
+        }
+    }
     val focusRequester = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { focusRequester.requestFocus() } }
 

@@ -100,4 +100,55 @@ object MediaPolicy {
         val base = clean.substringBeforeLast('.', clean)
         return "$base.mp4"
     }
+
+    // ---- Auto poster downloads (M2) -------------------------------------------------------------
+
+    /** Largest uncached video we will auto-download over a metered/cellular network just for a poster frame. */
+    const val AUTO_POSTER_MAX_CELLULAR_BYTES = 12L * 1024 * 1024
+
+    /**
+     * Whether an inline video bubble may fetch the video automatically to extract a poster frame.
+     * Allowed when the video is already on this phone, when it is small (<= 12 MB), or when the
+     * active network is unmetered (Wi-Fi). Otherwise a large video on cellular waits for a tap.
+     * An unknown size (0) on a metered network is treated as large.
+     */
+    fun shouldAutoFetchVideoPoster(alreadyLocal: Boolean, sizeBytes: Long, networkUnmetered: Boolean): Boolean {
+        if (alreadyLocal) return true
+        if (networkUnmetered) return true
+        return sizeBytes in 1..AUTO_POSTER_MAX_CELLULAR_BYTES
+    }
+
+    /** Human size label for a video card, e.g. "842 KB", "12.4 MB", "1.2 GB"; empty when unknown. */
+    fun formatBytes(bytes: Long): String {
+        if (bytes <= 0L) return ""
+        val kb = 1024.0
+        return when {
+            bytes < kb -> "$bytes B"
+            bytes < kb * kb -> String.format(java.util.Locale.US, "%.0f KB", bytes / kb)
+            bytes < kb * kb * kb -> String.format(java.util.Locale.US, "%.1f MB", bytes / (kb * kb))
+            else -> String.format(java.util.Locale.US, "%.1f GB", bytes / (kb * kb * kb))
+        }
+    }
+
+    // ---- Normalized-media cache cap (LRU) ---------------------------------------------------------
+
+    const val MEDIA_CACHE_MAX_BYTES = 150L * 1024 * 1024
+
+    data class CacheEntry(val name: String, val sizeBytes: Long, val lastModified: Long)
+
+    /**
+     * Picks least-recently-modified entries to delete so the cache fits within [maxBytes].
+     * Entries named in [protect] (e.g. the file just written / about to be opened) are never evicted.
+     */
+    fun lruEvictions(entries: List<CacheEntry>, maxBytes: Long = MEDIA_CACHE_MAX_BYTES, protect: Set<String> = emptySet()): List<String> {
+        var total = entries.sumOf { it.sizeBytes }
+        if (total <= maxBytes) return emptyList()
+        val out = ArrayList<String>()
+        for (e in entries.filter { it.name !in protect }.sortedWith(compareBy({ it.lastModified }, { it.name }))) {
+            if (total <= maxBytes) break
+            out += e.name
+            total -= e.sizeBytes
+        }
+        return out
+    }
 }

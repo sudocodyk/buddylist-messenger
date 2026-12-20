@@ -178,6 +178,7 @@ fun AppRoot(vm: BuddyViewModel) {
                         imageLoader = vm.imageLoader ?: vm.localImageLoader,
                         imageUrl = { a -> if (a.guid.startsWith("content://")) a.guid else vm.client?.attachmentUrl(a.guid, width = 480) },
                         videoPosterUrl = { a -> vm.videoPosters[a.guid] },
+                        videoPosterDeferred = { a -> vm.deferredVideoPosters[a.guid] == true },
                     )
                     BackHandler { vm.goHome() }
                 }

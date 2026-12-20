@@ -1026,34 +1026,70 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
     val videoPosters = mutableStateMapOf<String, String>()
     private val posterInFlight = HashSet<String>()
 
-    /** Downloads (if needed) and extracts a poster frame thumbnail for an inline video bubble. */
+    /** Video attachments whose poster was deliberately NOT auto-fetched (large + uncached on cellular). */
+    val deferredVideoPosters = mutableStateMapOf<String, Boolean>()
+
+    /** Local cache file an attachment would be stored in once downloaded. */
+    private fun localAttachmentFile(att: Attachment, ctx: Application): File = if (att.guid.startsWith("content://")) {
+        val partId = att.guid.substringAfterLast('/')
+        val ext = MmsPdu.extensionFor(att.mimeType ?: "video/mp4")
+        val name = att.transferName?.substringAfterLast('/')?.replace(Regex("[^A-Za-z0-9._ -]"), "_")?.takeIf { it.isNotBlank() } ?: ("mms-" + partId + ext)
+        File(ctx.cacheDir, "attachments/mms/" + partId + "/" + name)
+    } else {
+        val safe = att.displayName.replace(Regex("[/\\\\]"), "_")
+        File(ctx.cacheDir, "attachments/" + att.guid.hashCode() + "/" + safe)
+    }
+
+    /** True when the network in use is unmetered (Wi-Fi, ethernet). Unknown/offline counts as metered. */
+    private fun isNetworkUnmetered(ctx: Application): Boolean = try {
+        val cm = ctx.getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+        val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+        caps != null && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED) &&
+            caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    } catch (_: Throwable) {
+        false
+    }
+
+    private suspend fun publishPoster(guid: String, path: String) = withContext(Dispatchers.Main) {
+        videoPosters[guid] = path
+        deferredVideoPosters.remove(guid)
+    }
+
+    /**
+     * Extracts a poster frame thumbnail for an inline video bubble.
+     * Auto-downloads the video only if it is already on this phone, is <= 12 MB, or the phone is on
+     * unmetered Wi-Fi. A large uncached video on cellular shows a "tap to download" card instead.
+     */
     fun ensureVideoPoster(att: Attachment) {
         if (!MediaPolicy.isVideo(att.mimeType, att.transferName)) return
         if (videoPosters.containsKey(att.guid) || !posterInFlight.add(att.guid)) return
         val ctx = getApplication<Application>()
         viewModelScope.launch {
             try {
+                val target = localAttachmentFile(att, ctx)
+                val isMms = att.guid.startsWith("content://")
+                val alreadyLocal = withContext(Dispatchers.IO) { target.exists() && target.length() > 0L } || isMms
+                val allowed = MediaPolicy.shouldAutoFetchVideoPoster(alreadyLocal, att.totalBytes, isNetworkUnmetered(ctx))
+                if (!allowed) {
+                    withContext(Dispatchers.Main) { deferredVideoPosters[att.guid] = true }
+                    return@launch
+                }
                 val localFile = withContext(Dispatchers.IO) {
-                    if (att.guid.startsWith("content://")) {
-                        val partId = att.guid.substringAfterLast('/')
-                        val ext = MmsPdu.extensionFor(att.mimeType ?: "video/mp4")
-                        val name = att.transferName?.substringAfterLast('/')?.replace(Regex("[^A-Za-z0-9._ -]"), "_")?.takeIf { it.isNotBlank() } ?: ("mms-" + partId + ext)
-                        val f = File(ctx.cacheDir, "attachments/mms/" + partId + "/" + name)
-                        if (!f.exists() || f.length() == 0L) {
-                            f.parentFile?.mkdirs()
-                            ctx.contentResolver.openInputStream(android.net.Uri.parse(att.guid))?.use { input -> f.outputStream().use { input.copyTo(it) } }
+                    if (isMms) {
+                        if (!target.exists() || target.length() == 0L) {
+                            target.parentFile?.mkdirs()
+                            ctx.contentResolver.openInputStream(android.net.Uri.parse(att.guid))?.use { input -> target.outputStream().use { input.copyTo(it) } }
                         }
-                        f
+                        target
                     } else {
+                        if (target.exists() && target.length() > 0L) return@withContext target
                         val c = client ?: return@withContext null
-                        val safe = att.displayName.replace(Regex("[/\\\\]"), "_")
-                        val f = File(ctx.cacheDir, "attachments/" + att.guid.hashCode() + "/" + safe)
-                        if (!f.exists() || f.length() == 0L) c.downloadAttachment(att.guid, f)
-                        f
+                        c.downloadAttachment(att.guid, target)
+                        target
                     }
                 } ?: return@launch
                 val poster = withContext(Dispatchers.IO) { MediaAttachmentHelper.generateVideoPoster(localFile, ctx.cacheDir) }
-                if (poster != null) videoPosters[att.guid] = poster.absolutePath
+                if (poster != null) publishPoster(att.guid, poster.absolutePath)
             } catch (_: Throwable) {
                 // Best-effort thumbnail; tapping the bubble will still download & play.
             } finally {
@@ -1071,7 +1107,9 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
                 val safe = att.displayName.replace(Regex("[/\\\\]"), "_")
                 val rawFile = File(ctx.cacheDir, "attachments/" + att.guid.hashCode() + "/" + safe)
                 if (!rawFile.exists() || rawFile.length() == 0L) c.downloadAttachment(att.guid, rawFile)
-                val (openFile, openMime) = withContext(Dispatchers.IO) { prepareMediaFile(rawFile, att.mimeType, att.guid, ctx.cacheDir) }
+                val prepared = withContext(Dispatchers.IO) { prepareMediaFile(rawFile, att.mimeType, ctx.cacheDir) }
+                prepared.posterPath?.let { publishPoster(att.guid, it) }
+                val (openFile, openMime) = prepared.file to prepared.mime
                 val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", openFile)
                 val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, openMime)
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -1100,7 +1138,9 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
                             ?: throw IllegalStateException("The attachment isn't on this phone anymore.")
                     }
                 }
-                val (openFile, openMime) = withContext(Dispatchers.IO) { prepareMediaFile(rawFile, att.mimeType, att.guid, ctx.cacheDir) }
+                val prepared = withContext(Dispatchers.IO) { prepareMediaFile(rawFile, att.mimeType, ctx.cacheDir) }
+                prepared.posterPath?.let { publishPoster(att.guid, it) }
+                val (openFile, openMime) = prepared.file to prepared.mime
                 val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", openFile)
                 val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, openMime)
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -1113,11 +1153,12 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
         }
     }
 
-    private fun prepareMediaFile(rawFile: File, mimeType: String?, guid: String, cacheDir: File): Pair<File, String> = when {
+    private data class PreparedMedia(val file: File, val mime: String, val posterPath: String? = null)
+
+    private fun prepareMediaFile(rawFile: File, mimeType: String?, cacheDir: File): PreparedMedia = when {
         MediaPolicy.isVideo(mimeType, rawFile.name) -> {
             val prepared = MediaAttachmentHelper.prepareVideoForPlayback(rawFile, mimeType, cacheDir)
-            prepared.posterFile?.let { videoPosters[guid] = it.absolutePath }
-            prepared.videoFile to prepared.mimeType
+            PreparedMedia(prepared.videoFile, prepared.mimeType, prepared.posterFile?.absolutePath)
         }
         MediaPolicy.isHeicOrHeif(mimeType, rawFile.name) || (mimeType?.startsWith("image/") == true) -> {
             val normalized = MediaAttachmentHelper.prepareImageForDisplay(rawFile, mimeType, cacheDir)
@@ -1126,9 +1167,9 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
             } else {
                 mimeType ?: "image/*"
             }
-            normalized to finalMime
+            PreparedMedia(normalized, finalMime)
         }
-        else -> rawFile to (mimeType ?: "*/*")
+        else -> PreparedMedia(rawFile, mimeType ?: "*/*")
     }
 
     // ---- local customisation ---------------------------------------------------------------------

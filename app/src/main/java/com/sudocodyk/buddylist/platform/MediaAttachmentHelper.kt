@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.graphics.Matrix
+import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
@@ -58,7 +59,10 @@ object MediaAttachmentHelper {
         val outDir = File(cacheDir, "media_norm").apply { mkdirs() }
         val key = (sourceFile.absolutePath + ":" + sourceFile.length() + ":" + sourceFile.lastModified()).hashCode().toUInt().toString(16)
         val outFile = File(outDir, key + "-" + MediaPolicy.normalizedImageFileName(sourceFile.name))
-        if (outFile.exists() && outFile.length() > 0L) return outFile
+        if (outFile.exists() && outFile.length() > 0L) {
+            outFile.setLastModified(System.currentTimeMillis())
+            return outFile
+        }
 
         val decoded = decodeBitmap(sourceFile) ?: return sourceFile
         // On API 28+, ImageDecoder automatically applies EXIF orientation; BitmapFactory does not.
@@ -68,7 +72,11 @@ object MediaAttachmentHelper {
             FileOutputStream(outFile).use { fos ->
                 upright.compress(Bitmap.CompressFormat.JPEG, 92, fos)
             }
-            return if (outFile.exists() && outFile.length() > 0L) outFile else sourceFile
+            if (outFile.exists() && outFile.length() > 0L) {
+                pruneMediaCaches(cacheDir, protect = outFile)
+                return outFile
+            }
+            return sourceFile
         } catch (_: Throwable) {
             outFile.delete()
             return sourceFile
@@ -182,6 +190,7 @@ object MediaAttachmentHelper {
         val key = (sourceFile.absolutePath + ":" + sourceFile.length() + ":" + sourceFile.lastModified()).hashCode().toUInt().toString(16)
         val mp4File = File(outDir, key + "-" + MediaPolicy.normalizedVideoFileName(sourceFile.name))
         if (mp4File.exists() && mp4File.length() > 0L) {
+            mp4File.setLastModified(System.currentTimeMillis())
             val outPoster = poster ?: generateVideoPoster(mp4File, cacheDir)
             return PreparedVideo(mp4File, outPoster, "video/mp4")
         }
@@ -193,6 +202,7 @@ object MediaAttachmentHelper {
             MediaPolicy.VideoPlan.PLAY_DIRECT -> false
         }
         return if (ok && mp4File.exists() && mp4File.length() > 0L) {
+            pruneMediaCaches(cacheDir, protect = mp4File)
             PreparedVideo(mp4File, poster ?: generateVideoPoster(mp4File, cacheDir), "video/mp4")
         } else {
             mp4File.delete()
@@ -270,12 +280,39 @@ object MediaAttachmentHelper {
         }
     }
 
+    /** Cache directories for normalized media, capped together at [MediaPolicy.MEDIA_CACHE_MAX_BYTES]. */
+    private val MEDIA_CACHE_DIRS = listOf("media_norm", "media_video_mp4")
+
+    /**
+     * LRU-prunes the normalized photo and video caches so together they stay within 150 MB.
+     * [protect] is the file just produced (about to be opened) and is never deleted.
+     */
+    @Synchronized
+    fun pruneMediaCaches(cacheDir: File, protect: File? = null, maxBytes: Long = MediaPolicy.MEDIA_CACHE_MAX_BYTES) {
+        try {
+            val files = MEDIA_CACHE_DIRS.flatMap { File(cacheDir, it).listFiles()?.toList().orEmpty() }
+                .filter { it.isFile }
+            val entries = files.map { MediaPolicy.CacheEntry(it.absolutePath, it.length(), it.lastModified()) }
+            val evict = MediaPolicy.lruEvictions(entries, maxBytes, protect?.let { setOf(it.absolutePath) }.orEmpty())
+            evict.forEach { File(it).delete() }
+        } catch (_: Throwable) {
+            // Cache pruning is best-effort.
+        }
+    }
+
     /**
      * On-device MediaCodec HEVC -> H.264 MP4 transcode.
      * Used when a device lacks hardware HEVC playback support.
+     *
+     * Hardened:
+     * - Bounded by a wall-clock limit and a no-progress stall limit, so it can never spin forever.
+     * - Passes the source audio track through into the MP4 so videos keep their sound.
+     * - Copies decoder frames into the encoder honoring each plane's row stride and pixel stride
+     *   (via Image planes), instead of a raw buffer copy.
      */
     private fun transcodeVideoToH264Mp4(input: File, output: File): Boolean {
         val extractor = MediaExtractor()
+        val audioExtractor = MediaExtractor()
         var decoder: MediaCodec? = null
         var encoder: MediaCodec? = null
         var muxer: MediaMuxer? = null
@@ -283,13 +320,17 @@ object MediaAttachmentHelper {
             extractor.setDataSource(input.absolutePath)
             var videoTrack = -1
             var videoFormat: MediaFormat? = null
+            var audioTrack = -1
+            var audioFormat: MediaFormat? = null
             for (i in 0 until extractor.trackCount) {
                 val fmt = extractor.getTrackFormat(i)
                 val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
-                if (mime.startsWith("video/")) {
+                if (videoTrack < 0 && mime.startsWith("video/")) {
                     videoTrack = i
                     videoFormat = fmt
-                    break
+                } else if (audioTrack < 0 && mime.startsWith("audio/")) {
+                    audioTrack = i
+                    audioFormat = fmt
                 }
             }
             if (videoTrack < 0 || videoFormat == null) return false
@@ -298,19 +339,29 @@ object MediaAttachmentHelper {
             val width = videoFormat.getInteger(MediaFormat.KEY_WIDTH)
             val height = videoFormat.getInteger(MediaFormat.KEY_HEIGHT)
             val rotation = if (videoFormat.containsKey(MediaFormat.KEY_ROTATION)) videoFormat.getInteger(MediaFormat.KEY_ROTATION) else 0
-            val fps = if (videoFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) videoFormat.getInteger(MediaFormat.KEY_FRAME_RATE) else 30
+            val fps = if (videoFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                runCatching { videoFormat.getInteger(MediaFormat.KEY_FRAME_RATE) }.getOrDefault(30)
+            } else 30
+            val durationUs = if (videoFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                runCatching { videoFormat.getLong(MediaFormat.KEY_DURATION) }.getOrDefault(0L)
+            } else 0L
 
             val outFmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
                 setInteger(MediaFormat.KEY_BIT_RATE, (width * height * 4).coerceIn(1_500_000, 8_000_000))
-                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                setInteger(MediaFormat.KEY_FRAME_RATE, fps.coerceIn(1, 120))
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
             }
             encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             encoder.configure(outFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             encoder.start()
 
-            decoder = MediaCodec.createDecoderByType(videoFormat.getString(MediaFormat.KEY_MIME)!!)
+            val srcMime = videoFormat.getString(MediaFormat.KEY_MIME)!!
+            decoder = MediaCodec.createDecoderByType(srcMime)
+            // Ask the decoder for a flexible YUV layout so getOutputImage() gives us plane strides.
+            runCatching {
+                videoFormat.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+            }
             decoder.configure(videoFormat, null, null, 0)
             decoder.start()
 
@@ -318,16 +369,35 @@ object MediaAttachmentHelper {
             if (rotation != 0) muxer.setOrientationHint(rotation)
 
             var muxVideoTrack = -1
+            var muxAudioTrack = -1
+            var audioPassthrough = false
             var muxerStarted = false
             var inputDone = false
             var decodeDone = false
+            var encoderEosQueued = false
             var encodeDone = false
+            var pendingDecIdx = -1
+            var pendingDecInfo: MediaCodec.BufferInfo? = null
+            var framesWritten = 0
             val decInfo = MediaCodec.BufferInfo()
             val encInfo = MediaCodec.BufferInfo()
 
+            val startedAt = android.os.SystemClock.elapsedRealtime()
+            // Generous wall clock: 3x the clip duration (min 60 s), never more than 15 min.
+            val wallLimitMs = (durationUs / 1000L * 3).coerceIn(60_000L, 15 * 60_000L)
+            val stallLimitMs = 30_000L
+            var lastProgressAt = startedAt
+
             while (!encodeDone) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now - startedAt > wallLimitMs || now - lastProgressAt > stallLimitMs) {
+                    return false
+                }
+                var progressed = false
+
+                // 1. Feed compressed samples to the decoder.
                 if (!inputDone) {
-                    val inIdx = decoder.dequeueInputBuffer(10_000)
+                    val inIdx = decoder.dequeueInputBuffer(5_000)
                     if (inIdx >= 0) {
                         val inBuf = decoder.getInputBuffer(inIdx)!!
                         val sampleSize = extractor.readSampleData(inBuf, 0)
@@ -338,39 +408,71 @@ object MediaAttachmentHelper {
                             decoder.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
                             extractor.advance()
                         }
+                        progressed = true
                     }
                 }
-                if (!decodeDone) {
-                    val decIdx = decoder.dequeueOutputBuffer(decInfo, 10_000)
+
+                // 2. Pull decoded frames (held until the encoder has an input buffer, so no frame is dropped).
+                if (!decodeDone && pendingDecIdx < 0) {
+                    val decIdx = decoder.dequeueOutputBuffer(decInfo, 5_000)
                     if (decIdx >= 0) {
-                        val outBuf = decoder.getOutputBuffer(decIdx)
-                        val encInIdx = encoder.dequeueInputBuffer(10_000)
-                        if (encInIdx >= 0) {
-                            val encInBuf = encoder.getInputBuffer(encInIdx)!!
-                            encInBuf.clear()
-                            if (outBuf != null && decInfo.size > 0) {
-                                outBuf.position(decInfo.offset)
-                                outBuf.limit(decInfo.offset + decInfo.size)
-                                val copyBytes = minOf(decInfo.size, encInBuf.remaining())
-                                val slice = outBuf.slice().apply { limit(copyBytes) }
-                                encInBuf.put(slice)
-                                encoder.queueInputBuffer(encInIdx, 0, copyBytes, decInfo.presentationTimeUs, decInfo.flags)
-                            } else {
-                                encoder.queueInputBuffer(encInIdx, 0, 0, decInfo.presentationTimeUs, decInfo.flags)
-                            }
+                        pendingDecIdx = decIdx
+                        pendingDecInfo = MediaCodec.BufferInfo().apply {
+                            set(decInfo.offset, decInfo.size, decInfo.presentationTimeUs, decInfo.flags)
                         }
-                        decoder.releaseOutputBuffer(decIdx, false)
-                        if ((decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) decodeDone = true
+                        progressed = true
                     }
                 }
-                val encOutIdx = encoder.dequeueOutputBuffer(encInfo, 10_000)
+
+                // 3. Hand the held frame (or EOS) to the encoder.
+                if (pendingDecIdx >= 0) {
+                    val info = pendingDecInfo!!
+                    val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                    val encInIdx = encoder.dequeueInputBuffer(5_000)
+                    if (encInIdx >= 0) {
+                        var queued = 0
+                        if (info.size > 0) {
+                            queued = copyDecodedFrameToEncoder(decoder, pendingDecIdx, info, encoder, encInIdx, width, height)
+                        }
+                        val flags = if (isEos) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0
+                        encoder.queueInputBuffer(encInIdx, 0, queued, info.presentationTimeUs, flags)
+                        if (isEos) {
+                            encoderEosQueued = true
+                            decodeDone = true
+                        }
+                        decoder.releaseOutputBuffer(pendingDecIdx, false)
+                        pendingDecIdx = -1
+                        pendingDecInfo = null
+                        progressed = true
+                    }
+                } else if (decodeDone && !encoderEosQueued) {
+                    // Decoder finished without an EOS-flagged output buffer: signal EOS ourselves.
+                    val encInIdx = encoder.dequeueInputBuffer(5_000)
+                    if (encInIdx >= 0) {
+                        encoder.queueInputBuffer(encInIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        encoderEosQueued = true
+                        progressed = true
+                    }
+                }
+
+                // 4. Drain encoded output.
+                val encOutIdx = encoder.dequeueOutputBuffer(encInfo, 5_000)
                 when {
                     encOutIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         if (!muxerStarted) {
                             muxVideoTrack = muxer.addTrack(encoder.outputFormat)
+                            // Add the audio track (passthrough) before the muxer starts.
+                            if (audioTrack >= 0 && audioFormat != null) {
+                                muxAudioTrack = try {
+                                    muxer.addTrack(audioFormat).also { audioPassthrough = true }
+                                } catch (_: Throwable) {
+                                    -1 // Unsupported audio codec for MP4: keep the video, drop audio.
+                                }
+                            }
                             muxer.start()
                             muxerStarted = true
                         }
+                        progressed = true
                     }
                     encOutIdx >= 0 -> {
                         val encoded = encoder.getOutputBuffer(encOutIdx)
@@ -378,14 +480,23 @@ object MediaAttachmentHelper {
                             encoded.position(encInfo.offset)
                             encoded.limit(encInfo.offset + encInfo.size)
                             muxer.writeSampleData(muxVideoTrack, encoded, encInfo)
+                            framesWritten++
                         }
                         encoder.releaseOutputBuffer(encOutIdx, false)
                         if ((encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) encodeDone = true
+                        progressed = true
                     }
                 }
+                if (progressed) lastProgressAt = android.os.SystemClock.elapsedRealtime()
             }
+
+            // 5. Copy the original audio samples through unchanged.
+            if (muxerStarted && audioPassthrough && muxAudioTrack >= 0) {
+                copyAudioTrack(audioExtractor, input, audioTrack, muxer, muxAudioTrack)
+            }
+
             if (muxerStarted) muxer.stop()
-            muxerStarted
+            muxerStarted && framesWritten > 0
         } catch (_: Throwable) {
             false
         } finally {
@@ -393,6 +504,103 @@ object MediaAttachmentHelper {
             try { encoder?.stop(); encoder?.release() } catch (_: Throwable) {}
             try { muxer?.release() } catch (_: Throwable) {}
             try { extractor.release() } catch (_: Throwable) {}
+            try { audioExtractor.release() } catch (_: Throwable) {}
+        }
+    }
+
+    /** Copies the source audio track's compressed samples into [muxer] unchanged. */
+    private fun copyAudioTrack(audioExtractor: MediaExtractor, input: File, audioTrack: Int, muxer: MediaMuxer, muxAudioTrack: Int) {
+        try {
+            audioExtractor.setDataSource(input.absolutePath)
+            val fmt = audioExtractor.getTrackFormat(audioTrack)
+            audioExtractor.selectTrack(audioTrack)
+            val maxBuf = if (fmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                maxOf(runCatching { fmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) }.getOrDefault(0), 64 * 1024)
+            } else 256 * 1024
+            val buf = ByteBuffer.allocate(maxBuf)
+            val info = MediaCodec.BufferInfo()
+            while (true) {
+                val size = audioExtractor.readSampleData(buf, 0)
+                if (size < 0) break
+                info.set(0, size, audioExtractor.sampleTime, audioExtractor.sampleFlags and MediaCodec.BUFFER_FLAG_KEY_FRAME)
+                muxer.writeSampleData(muxAudioTrack, buf, info)
+                if (!audioExtractor.advance()) break
+            }
+        } catch (_: Throwable) {
+            // Audio passthrough is best-effort; the video track is already written.
+        }
+    }
+
+    /**
+     * Copies a decoded YUV420 frame into the encoder's input, respecting row stride and pixel stride
+     * on both sides. Returns the number of bytes queued.
+     */
+    private fun copyDecodedFrameToEncoder(
+        decoder: MediaCodec,
+        decIdx: Int,
+        info: MediaCodec.BufferInfo,
+        encoder: MediaCodec,
+        encInIdx: Int,
+        width: Int,
+        height: Int,
+    ): Int {
+        val srcImage = try { decoder.getOutputImage(decIdx) } catch (_: Throwable) { null }
+        val dstImage = try { encoder.getInputImage(encInIdx) } catch (_: Throwable) { null }
+        if (srcImage != null && dstImage != null) {
+            try {
+                val w = minOf(width, srcImage.width, dstImage.width)
+                val h = minOf(height, srcImage.height, dstImage.height)
+                for (plane in 0 until 3) {
+                    val sub = if (plane == 0) 1 else 2
+                    copyPlane(
+                        srcImage.planes[plane], dstImage.planes[plane],
+                        (w + sub - 1) / sub, (h + sub - 1) / sub,
+                    )
+                }
+                return w * h * 3 / 2
+            } catch (_: Throwable) {
+                // fall through to raw copy
+            }
+        }
+        // Fallback: raw buffer copy (codec produced no Image).
+        val outBuf = decoder.getOutputBuffer(decIdx) ?: return 0
+        val encInBuf = encoder.getInputBuffer(encInIdx) ?: return 0
+        encInBuf.clear()
+        outBuf.position(info.offset)
+        outBuf.limit(info.offset + info.size)
+        val copyBytes = minOf(info.size, encInBuf.remaining())
+        encInBuf.put(outBuf.slice().apply { limit(copyBytes) })
+        return copyBytes
+    }
+
+    /** Copies one YUV plane sample-by-sample, honoring row stride and pixel stride of both planes. */
+    private fun copyPlane(src: Image.Plane, dst: Image.Plane, planeWidth: Int, planeHeight: Int) {
+        val sb = src.buffer.duplicate()
+        val db = dst.buffer.duplicate()
+        val sRow = src.rowStride
+        val dRow = dst.rowStride
+        val sPix = src.pixelStride
+        val dPix = dst.pixelStride
+        val sBase = sb.position()
+        val dBase = db.position()
+        if (sPix == 1 && dPix == 1) {
+            val row = ByteArray(planeWidth)
+            for (y in 0 until planeHeight) {
+                val sp = sBase + y * sRow
+                val dp = dBase + y * dRow
+                if (sp + planeWidth > sb.limit() || dp + planeWidth > db.limit()) break
+                sb.position(sp); sb.get(row, 0, planeWidth)
+                db.position(dp); db.put(row, 0, planeWidth)
+            }
+            return
+        }
+        for (y in 0 until planeHeight) {
+            for (x in 0 until planeWidth) {
+                val sp = sBase + y * sRow + x * sPix
+                val dp = dBase + y * dRow + x * dPix
+                if (sp >= sb.limit() || dp >= db.limit()) break
+                db.put(dp, sb.get(sp))
+            }
         }
     }
 }

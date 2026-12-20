@@ -395,7 +395,8 @@ fun SetupScreen(ui: SetupUi, actions: SetupActions) {
                     )
 
                     // Transport security pill
-                    if (transportLabel != null) {
+                    // The amber Off-LAN Encryption Warning card carries the warning alone; only show the pill for safe transports.
+                    if (transportLabel != null && offLanWarning == null) {
                         Spacer(Modifier.height(8.dp))
                         val isSafe = offLanWarning == null
                         Row(

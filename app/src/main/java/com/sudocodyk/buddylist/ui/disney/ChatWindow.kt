@@ -394,10 +394,6 @@ fun ChatWindow(
                                 },
                         )
                     }
-                    if (activeCh != null && ui.channels.size > 1) {
-                        Spacer(Modifier.width(6.dp))
-                        ChannelPill(activeCh, selected = true, onClick = ::switchChannel)
-                    }
                 }
                 Spacer(Modifier.width(8.dp))
                 val canSend = field.text.isNotBlank() && ui.channel != null

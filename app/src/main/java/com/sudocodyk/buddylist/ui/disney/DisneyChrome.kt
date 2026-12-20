@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
@@ -71,7 +72,7 @@ fun DisneySorcererBanner(
         Box(
             Modifier
                 .fillMaxWidth()
-                .height(120.dp)
+                .aspectRatio(3f)
                 .background(Dz.NavyDeep),
         ) {
             Image(

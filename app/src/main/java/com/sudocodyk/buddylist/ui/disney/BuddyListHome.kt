@@ -342,11 +342,11 @@ private fun BuddyRowItem(
             .fillMaxWidth()
             .background(if (selected) Dz.Selected else Dz.Surface)
             .clickable(onClick = onClick)
-            .heightIn(min = 46.dp)
-            .padding(horizontal = 14.dp, vertical = 5.dp),
+            .heightIn(min = 40.dp)
+            .padding(horizontal = 14.dp, vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        BuddyAvatar(name = row.title, online = online, size = 36.dp)
+        BuddyAvatar(name = row.title, online = online, size = 32.dp)
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {

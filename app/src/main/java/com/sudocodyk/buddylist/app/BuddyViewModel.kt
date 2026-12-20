@@ -54,7 +54,10 @@ import com.sudocodyk.buddylist.domain.SearchHit
 import com.sudocodyk.buddylist.domain.SmsMessage
 import com.sudocodyk.buddylist.domain.SmsRoleState
 import com.sudocodyk.buddylist.domain.SmsThread
+import com.sudocodyk.buddylist.domain.MediaPolicy
+import com.sudocodyk.buddylist.domain.MessageDeduplicator
 import com.sudocodyk.buddylist.domain.UnifiedTranscript
+import com.sudocodyk.buddylist.platform.MediaAttachmentHelper
 import com.sudocodyk.buddylist.platform.sms.SmsEvents
 import com.sudocodyk.buddylist.platform.sms.SmsRepository
 import com.sudocodyk.buddylist.platform.sms.MmsDownloader
@@ -806,21 +809,8 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
     }
 
     // ---- message store ------------------------------------------------------------------------
-    private fun merge(list: List<Message>, m: Message): List<Message> {
-        var idx = list.indexOfFirst { it.guid == m.guid }
-        if (idx < 0 && m.tempGuid != null) idx = list.indexOfFirst { it.guid == m.tempGuid }
-        if (idx < 0 && m.isFromMe) idx = list.indexOfFirst { it.localState == Message.LocalState.SENDING && it.cleanText == m.cleanText && m.cleanText.isNotEmpty() }
-        if (idx >= 0) {
-            val out = list.toMutableList()
-            out[idx] = m.copy(localState = Message.LocalState.CONFIRMED)
-            return out.sortedBy { if (it.dateCreated > 0) it.dateCreated else Long.MAX_VALUE }
-        }
-        val out = list.toMutableList()
-        var pos = out.size
-        while (pos > 0 && out[pos - 1].dateCreated > m.dateCreated && out[pos - 1].localState == Message.LocalState.CONFIRMED) pos--
-        out.add(pos, m)
-        return out
-    }
+    private fun merge(list: List<Message>, m: Message): List<Message> =
+        MessageDeduplicator.mergeSingle(list, m)
 
     private fun ingest(m: Message, live: Boolean) {
         val cg = m.chatGuid ?: return
@@ -848,7 +838,7 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
         if (signedOn) lastPresence[cg] = Presence.ONLINE
         if (buddyApp.isForeground) {
             if (signedOn && local.settings.buddyAlerts) {
-                play(Sounds.Fx.DOOR_OPEN)
+                play(if (Sounds.isSpecialChimeBuddy(sn)) Sounds.Fx.DISNEY_CHIME else Sounds.Fx.DOOR_OPEN)
                 showAlert(sn, signedOn = true)
                 viewModelScope.launch { delay(900); play(Sounds.Fx.IM_RECEIVE) }
             } else if (!m.isReaction) {
@@ -1032,6 +1022,46 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
         }
     }
 
+    /** Cached local JPEG poster-frame paths for video attachments (attachmentGuid -> absolutePath). */
+    val videoPosters = mutableStateMapOf<String, String>()
+    private val posterInFlight = HashSet<String>()
+
+    /** Downloads (if needed) and extracts a poster frame thumbnail for an inline video bubble. */
+    fun ensureVideoPoster(att: Attachment) {
+        if (!MediaPolicy.isVideo(att.mimeType, att.transferName)) return
+        if (videoPosters.containsKey(att.guid) || !posterInFlight.add(att.guid)) return
+        val ctx = getApplication<Application>()
+        viewModelScope.launch {
+            try {
+                val localFile = withContext(Dispatchers.IO) {
+                    if (att.guid.startsWith("content://")) {
+                        val partId = att.guid.substringAfterLast('/')
+                        val ext = MmsPdu.extensionFor(att.mimeType ?: "video/mp4")
+                        val name = att.transferName?.substringAfterLast('/')?.replace(Regex("[^A-Za-z0-9._ -]"), "_")?.takeIf { it.isNotBlank() } ?: ("mms-" + partId + ext)
+                        val f = File(ctx.cacheDir, "attachments/mms/" + partId + "/" + name)
+                        if (!f.exists() || f.length() == 0L) {
+                            f.parentFile?.mkdirs()
+                            ctx.contentResolver.openInputStream(android.net.Uri.parse(att.guid))?.use { input -> f.outputStream().use { input.copyTo(it) } }
+                        }
+                        f
+                    } else {
+                        val c = client ?: return@withContext null
+                        val safe = att.displayName.replace(Regex("[/\\\\]"), "_")
+                        val f = File(ctx.cacheDir, "attachments/" + att.guid.hashCode() + "/" + safe)
+                        if (!f.exists() || f.length() == 0L) c.downloadAttachment(att.guid, f)
+                        f
+                    }
+                } ?: return@launch
+                val poster = withContext(Dispatchers.IO) { MediaAttachmentHelper.generateVideoPoster(localFile, ctx.cacheDir) }
+                if (poster != null) videoPosters[att.guid] = poster.absolutePath
+            } catch (_: Throwable) {
+                // Best-effort thumbnail; tapping the bubble will still download & play.
+            } finally {
+                posterInFlight.remove(att.guid)
+            }
+        }
+    }
+
     fun openAttachment(att: Attachment) {
         if (att.guid.startsWith("content://")) { openMmsPart(att); return }
         val c = client ?: return
@@ -1039,46 +1069,66 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
         viewModelScope.launch {
             try {
                 val safe = att.displayName.replace(Regex("[/\\\\]"), "_")
-                val f = File(ctx.cacheDir, "attachments/${att.guid.hashCode()}/$safe")
-                if (!f.exists() || f.length() == 0L) c.downloadAttachment(att.guid, f)
-                val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", f)
-                val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, att.mimeType ?: "*/*")
+                val rawFile = File(ctx.cacheDir, "attachments/" + att.guid.hashCode() + "/" + safe)
+                if (!rawFile.exists() || rawFile.length() == 0L) c.downloadAttachment(att.guid, rawFile)
+                val (openFile, openMime) = withContext(Dispatchers.IO) { prepareMediaFile(rawFile, att.mimeType, att.guid, ctx.cacheDir) }
+                val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", openFile)
+                val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, openMime)
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                ctx.startActivity(Intent.createChooser(intent, "Open ${att.displayName}").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                ctx.startActivity(Intent.createChooser(intent, "Open " + att.displayName).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                dialog = AimDialog("File Transfer", "Couldn't open ${att.displayName}: ${e.message}")
+                dialog = AimDialog("File Transfer", "Couldn't open " + att.displayName + ": " + e.message)
             }
         }
     }
 
-    /** Opens a picture/file from an MMS: copied into our cache and shared through our FileProvider. */
+    /** Opens a picture/video/file from an MMS: copied into cache, HEIC/EXIF or MOV/HEVC normalized, shared via FileProvider. */
     private fun openMmsPart(att: Attachment) {
         val ctx = getApplication<Application>()
         viewModelScope.launch {
             try {
                 val partId = att.guid.substringAfterLast('/')
                 val ext = MmsPdu.extensionFor(att.mimeType ?: "")
-                val name = (att.transferName?.substringAfterLast('/')?.replace(Regex("[^A-Za-z0-9._ -]"), "_")?.takeIf { it.isNotBlank() } ?: "mms-$partId$ext")
-                val f = File(ctx.cacheDir, "attachments/mms/$partId/$name")
+                val name = (att.transferName?.substringAfterLast('/')?.replace(Regex("[^A-Za-z0-9._ -]"), "_")?.takeIf { it.isNotBlank() } ?: ("mms-" + partId + ext))
+                val rawFile = File(ctx.cacheDir, "attachments/mms/" + partId + "/" + name)
                 withContext(Dispatchers.IO) {
-                    if (!f.exists() || f.length() == 0L) {
-                        f.parentFile?.mkdirs()
-                        ctx.contentResolver.openInputStream(android.net.Uri.parse(att.guid))?.use { input -> f.outputStream().use { input.copyTo(it) } }
-                            ?: throw IllegalStateException("The picture isn't on this phone anymore.")
+                    if (!rawFile.exists() || rawFile.length() == 0L) {
+                        rawFile.parentFile?.mkdirs()
+                        ctx.contentResolver.openInputStream(android.net.Uri.parse(att.guid))?.use { input -> rawFile.outputStream().use { input.copyTo(it) } }
+                            ?: throw IllegalStateException("The attachment isn't on this phone anymore.")
                     }
                 }
-                val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", f)
-                val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, att.mimeType ?: "*/*")
+                val (openFile, openMime) = withContext(Dispatchers.IO) { prepareMediaFile(rawFile, att.mimeType, att.guid, ctx.cacheDir) }
+                val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", openFile)
+                val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, openMime)
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
                 ctx.startActivity(Intent.createChooser(intent, "Open " + att.displayName).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                dialog = AimDialog("Picture Message", "Couldn't open this picture: " + (e.message ?: ""))
+                dialog = AimDialog("Picture Message", "Couldn't open this attachment: " + (e.message ?: ""))
             }
         }
+    }
+
+    private fun prepareMediaFile(rawFile: File, mimeType: String?, guid: String, cacheDir: File): Pair<File, String> = when {
+        MediaPolicy.isVideo(mimeType, rawFile.name) -> {
+            val prepared = MediaAttachmentHelper.prepareVideoForPlayback(rawFile, mimeType, cacheDir)
+            prepared.posterFile?.let { videoPosters[guid] = it.absolutePath }
+            prepared.videoFile to prepared.mimeType
+        }
+        MediaPolicy.isHeicOrHeif(mimeType, rawFile.name) || (mimeType?.startsWith("image/") == true) -> {
+            val normalized = MediaAttachmentHelper.prepareImageForDisplay(rawFile, mimeType, cacheDir)
+            val finalMime = if (normalized.extension.equals("jpg", ignoreCase = true) || normalized.extension.equals("jpeg", ignoreCase = true)) {
+                "image/jpeg"
+            } else {
+                mimeType ?: "image/*"
+            }
+            normalized to finalMime
+        }
+        else -> rawFile to (mimeType ?: "*/*")
     }
 
     // ---- local customisation ---------------------------------------------------------------------

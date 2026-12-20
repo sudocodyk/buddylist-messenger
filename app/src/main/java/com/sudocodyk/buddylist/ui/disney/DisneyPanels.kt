@@ -13,21 +13,18 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -39,70 +36,65 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
-import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.TextFieldValue
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.sudocodyk.buddylist.domain.AwayMessage
-import com.sudocodyk.buddylist.domain.BuddyLogic
 import com.sudocodyk.buddylist.domain.ParkStatus
 import com.sudocodyk.buddylist.domain.SearchHit
+import com.sudocodyk.buddylist.domain.ServerUrlPolicy
 import com.sudocodyk.buddylist.domain.SmsRole
 import com.sudocodyk.buddylist.domain.SmsRoleState
 
 @Composable
-fun DzField(
-    value: String,
-    onChange: (String) -> Unit,
-    placeholder: String,
-    modifier: Modifier = Modifier,
-    password: Boolean = false,
-    keyboardType: KeyboardType = KeyboardType.Text,
-    singleLine: Boolean = true,
-    onKey: ((androidx.compose.ui.input.key.KeyEvent) -> Boolean)? = null,
-    focusRequester: FocusRequester? = null,
+private fun DzSheet(
+    title: String,
+    onClose: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
 ) {
-    var tfv by remember { mutableStateOf(TextFieldValue(value, TextRange(value.length))) }
-    if (tfv.text != value) tfv = TextFieldValue(value, TextRange(value.length))
-    val shape = RoundedCornerShape(7.dp)
-    var m = modifier.fillMaxWidth().heightIn(min = 40.dp).clip(shape).background(Color.White).border(1.5.dp, Dz.Gold, shape).padding(horizontal = 10.dp, vertical = 9.dp)
-    if (focusRequester != null) m = m.focusRequester(focusRequester)
-    if (onKey != null) m = m.onPreviewKeyEvent { onKey(it) }
-    BasicTextField(
-        value = tfv,
-        onValueChange = { tfv = it; onChange(it.text) },
-        modifier = m,
-        textStyle = Dz.body.copy(fontSize = 15.sp),
-        singleLine = singleLine,
-        cursorBrush = SolidColor(Dz.Navy),
-        visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
-        keyboardOptions = KeyboardOptions(keyboardType = if (password) KeyboardType.Password else keyboardType),
-        decorationBox = { inner ->
-            Box {
-                if (tfv.text.isEmpty()) BasicText(placeholder, style = Dz.body.copy(color = Dz.Muted, fontSize = 15.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                inner()
-            }
-        },
-    )
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Dz.Scrim)
+            .clickable(onClick = onClose)
+            .onPreviewKeyEvent { e ->
+                if (e.type == KeyEventType.KeyDown && e.key == Key.Escape) { onClose(); true } else false
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .clip(RoundedCornerShape(14.dp))
+                .background(Dz.Surface)
+                .border(1.dp, Dz.Hairline, RoundedCornerShape(14.dp))
+                .clickable(enabled = false) {},
+        ) {
+            DzTitleBar(title = title, trailing = {
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onClose)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    BasicText("Done", style = Dz.small.copy(color = Color.White, fontWeight = FontWeight.SemiBold))
+                }
+            })
+            content()
+        }
+    }
 }
 
-/** Add Buddy / New Message: the only place the phonebook is searchable. Nothing is added until Cody says so. */
 @Composable
 fun AddBuddySheet(
     query: String,
@@ -116,110 +108,197 @@ fun AddBuddySheet(
     if (sel > hits.lastIndex) sel = 0
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
-    DzSheet("Add Buddy · New Message", onClose) {
-        Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+    DzSheet("People · Add Buddy", onClose) {
+        Column(Modifier.padding(12.dp)) {
             DzField(
-                query, onQuery, "Type a name, number or email", focusRequester = focus,
-                onKey = { e ->
-                    if (e.type != KeyEventType.KeyDown) false else when (e.key) {
-                        Key.Enter, Key.NumPadEnter -> { hits.getOrNull(sel)?.let(onMessage); true }
-                        Key.DirectionDown -> { if (sel < hits.lastIndex) sel++; true }
-                        Key.DirectionUp -> { if (sel > 0) sel--; true }
-                        Key.Escape -> { onClose(); true }
-                        else -> false
-                    }
-                },
-            )
-        }
-        if (query.isBlank()) {
-            Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 8.dp, bottom = 10.dp), verticalAlignment = Alignment.Bottom) {
-                BasicText(
-                    "Start typing to find anyone in your contacts or chats. Choose Add to Buddy List to keep them pinned at the top, so you never type their name again.",
-                    Modifier.weight(1f).padding(bottom = 10.dp, end = 8.dp), style = Dz.small,
-                )
-                StandingGoofy(70.dp)
-            }
-        } else if (hits.isEmpty()) {
-            BasicText("No matches for \"$query\". Type a full phone number or email to message someone new.", Modifier.padding(horizontal = 14.dp, vertical = 12.dp), style = Dz.small)
-        } else {
-            val hitsState = rememberLazyListState()
-            LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false).snapBottomEdge(hitsState), state = hitsState) {
-                itemsIndexed(hits, key = { _, h -> h.address }) { i, h ->
-                    Row(
-                        Modifier.fillMaxWidth().background(if (i == sel) Dz.Selected else Dz.Cream).clickable { sel = i; onMessage(h) }
-                            .padding(horizontal = 12.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        BuddyBadge(h.name, 32.dp, pinned = h.isSaved)
-                        Spacer(Modifier.width(9.dp))
-                        Column(Modifier.weight(1f)) {
-                            BasicText(h.name, style = Dz.bodyBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            BasicText(BuddyLogic.prettyAddress(h.address) + " · " + h.source.label, style = Dz.tiny, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                value = query,
+                onValueChange = onQuery,
+                placeholder = "Name, phone number, or Apple ID",
+                modifier = Modifier
+                    .focusRequester(focus)
+                    .onPreviewKeyEvent { e ->
+                        if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        when (e.key) {
+                            Key.DirectionDown -> { if (hits.isNotEmpty()) sel = (sel + 1).coerceAtMost(hits.lastIndex); true }
+                            Key.DirectionUp -> { if (hits.isNotEmpty()) sel = (sel - 1).coerceAtLeast(0); true }
+                            Key.Enter, Key.NumPadEnter -> { hits.getOrNull(sel)?.let(onMessage); true }
+                            else -> false
                         }
-                        Spacer(Modifier.width(6.dp))
-                        if (h.isSaved) DzPill("On list", Dz.Gold, outlined = true) else DzButton("+ Add", { onAdd(h) }, primary = true, compact = true)
+                    },
+            )
+            Spacer(Modifier.height(10.dp))
+            if (query.isBlank()) {
+                BasicText("Type a name or phone number to message or pin to My Buddies.", style = Dz.small)
+            } else if (hits.isEmpty()) {
+                BasicText("No matches found.", style = Dz.small)
+            } else {
+                LazyColumn(Modifier.heightIn(max = 320.dp)) {
+                    itemsIndexed(hits, key = { _, h -> h.address }) { idx, hit ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (idx == sel) Dz.Selected else Dz.Surface)
+                                .clickable { onMessage(hit) }
+                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            BuddyAvatar(name = hit.name, online = true, size = 34.dp, showDot = false)
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f)) {
+                                BasicText(hit.name, style = Dz.bodyBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                BasicText(hit.address + " · " + hit.source.label, style = Dz.tiny, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            if (!hit.isSaved) {
+                                Spacer(Modifier.width(8.dp))
+                                DzButton("Pin", { onAdd(hit) })
+                            }
+                        }
                     }
                 }
             }
-            Spacer(Modifier.size(4.dp))
         }
-        KeyHints(listOf("ENTER" to "Message", "↑↓" to "Choose", "ESC" to "Close"))
     }
 }
 
-/** Park status picker. Statuses are display-only and never sent to anyone. */
+/**
+ * Berm Away Switch sheet (local only — never sent to buddies, never an auto-reply).
+ */
 @Composable
-fun ParkStatusSheet(current: AwayMessage?, saved: List<AwayMessage>, onPick: (AwayMessage?) -> Unit, onClose: () -> Unit) {
-    var custom by remember { mutableStateOf<String?>(null) }
-    val options = (ParkStatus.PRESETS + saved.filter { s -> ParkStatus.PRESETS.none { it.label == s.label } })
-    DzSheet("Park Status", onClose) {
-        val parkState = rememberLazyListState()
-        LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false).snapBottomEdge(parkState), state = parkState) {
-            item {
-            Row(Modifier.fillMaxWidth().background(Dz.Paper).padding(start = 12.dp, end = 8.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                // Note centred against Goofy (he keeps standing on the gold floor line).
-                BasicText(
-                    "Only you see this. It's never sent to your buddies.",
-                    Modifier.weight(1f).padding(end = 8.dp), style = Dz.small.copy(color = Dz.Navy),
-                )
-                StandingGoofy(58.dp)
-            }
-            GoldRule(1.dp)
-            }
-            items(options) { o ->
-                val on = if (ParkStatus.isAvailable(o)) ParkStatus.isAvailable(current) else current?.label == o.label
-                Row(
-                    Modifier.fillMaxWidth().clickable { onPick(if (ParkStatus.isAvailable(o)) null else o) }.heightIn(min = 36.dp).padding(horizontal = 14.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+fun ParkStatusSheet(
+    current: AwayMessage?,
+    saved: List<AwayMessage>,
+    onPick: (AwayMessage?) -> Unit,
+    onClose: () -> Unit,
+) {
+    val bermOn = !ParkStatus.isAvailable(current)
+    val bermPreset = AwayMessage("Behind the Berm", "Behind the Berm")
+    val presets = remember(saved) {
+        val base = listOf(bermPreset) + ParkStatus.PRESETS.filterNot { ParkStatus.isAvailable(it) }
+        val extra = saved.filter { s -> base.none { it.label == s.label } && !ParkStatus.isAvailable(s) }
+        base + extra
+    }
+
+    DzSheet("Berm · Away Status", onClose) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            // Primary Berm ON/OFF Switch Card
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (bermOn) Dz.AimBlueLight else Dz.SurfaceAlt)
+                    .border(1.5.dp, if (bermOn) Dz.IMessageBlue else Dz.Hairline, RoundedCornerShape(12.dp))
+                    .clickable {
+                        if (bermOn) onPick(null) else onPick(bermPreset)
+                    }
+                    .padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    BasicText(
+                        text = if (bermOn) "Behind the Berm" else "Berm Switch",
+                        style = Dz.bodyBold.copy(fontSize = 16.sp, color = Dz.Ink),
+                    )
+                    BasicText(
+                        text = if (bermOn) "Away status active on your screen only." else "Flip on when you step inside the parks.",
+                        style = Dz.small.copy(color = Dz.Muted),
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                // Clean pill toggle switch
+                Box(
+                    modifier = Modifier
+                        .width(52.dp)
+                        .height(30.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(if (bermOn) Dz.IMessageBlue else Dz.PaperEdge)
+                        .padding(3.dp),
+                    contentAlignment = if (bermOn) Alignment.CenterEnd else Alignment.CenterStart,
                 ) {
-                    Box(Modifier.size(18.dp).clip(CircleShape).border(1.5.dp, Dz.Gold, CircleShape).background(Dz.Paper), contentAlignment = Alignment.Center) {
-                        if (on) Box(Modifier.size(10.dp).clip(CircleShape).background(Dz.Navy))
-                    }
-                    Spacer(Modifier.width(10.dp))
-                    BasicText(o.label, Modifier.weight(1f), style = if (on) Dz.bodyBold.copy(color = Dz.Navy) else Dz.body, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Box(
+                        Modifier
+                            .size(24.dp)
+                            .clip(CircleShape)
+                            .background(Color.White)
+                    )
                 }
             }
-            item {
-            val c = custom
-            if (c == null) {
-                Row(Modifier.fillMaxWidth().clickable { custom = "" }.heightIn(min = 36.dp).padding(horizontal = 14.dp, vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(26.dp), contentAlignment = Alignment.Center) { BasicText("+", style = Dz.bodyBold.copy(color = Dz.Gold, fontSize = 18.sp)) }
-                    Spacer(Modifier.width(2.dp))
-                    BasicText("Custom...", style = Dz.body.copy(color = Dz.Navy))
-                }
-            } else {
-                Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
-                    DzField(c, { custom = it.take(40) }, "e.g. Dole Whip break")
-                    Spacer(Modifier.size(6.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        DzButton("Use status", { val t = c.trim(); if (t.isNotEmpty()) onPick(AwayMessage(t, t)) }, primary = true, enabled = c.isNotBlank())
-                        DzButton("Cancel", { custom = null })
-                    }
-                }
+
+            // Clear non-auto-reply guarantee
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Dz.SurfaceAlt)
+                    .padding(horizontal = 11.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                BasicText(
+                    text = "Local only — never sent to buddies and never sends an auto-reply.",
+                    style = Dz.tiny.copy(color = Dz.Muted, fontWeight = FontWeight.Medium),
+                )
             }
-            Spacer(Modifier.size(8.dp))
+
+            // Optional Berm location presets
+            BasicText(
+                text = "QUICK STATUS",
+                style = Dz.tiny.copy(color = Dz.AimBlueDeep, fontWeight = FontWeight.SemiBold, letterSpacing = 0.6.sp),
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                // Available (Berm Off)
+                BermOptionRow(
+                    label = "Available (Berm Off)",
+                    selected = !bermOn,
+                    onClick = { onPick(null) },
+                )
+                presets.forEach { preset ->
+                    BermOptionRow(
+                        label = preset.label,
+                        selected = bermOn && current?.label == preset.label,
+                        onClick = { onPick(preset) },
+                    )
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun BermOptionRow(label: String, selected: Boolean, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(9.dp))
+            .background(if (selected) Dz.Selected else Dz.Surface)
+            .border(1.dp, if (selected) Dz.IMessageBlue else Dz.Hairline, RoundedCornerShape(9.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .size(16.dp)
+                .clip(CircleShape)
+                .background(if (selected) Dz.IMessageBlue else Dz.Surface)
+                .border(1.5.dp, if (selected) Dz.IMessageBlue else Dz.PaperEdge, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (selected) Box(Modifier.size(6.dp).clip(CircleShape).background(Color.White))
+        }
+        Spacer(Modifier.width(10.dp))
+        BasicText(
+            text = label,
+            style = Dz.body.copy(
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (selected) Dz.AimBlueDeep else Dz.Ink,
+            ),
+        )
     }
 }
 
@@ -267,176 +346,204 @@ class SetupActions(
 @Composable
 fun SetupScreen(ui: SetupUi, actions: SetupActions) {
     var name by remember { mutableStateOf(ui.screenName) }
-    Column(Modifier.fillMaxSize().background(Dz.Cream).onPreviewKeyEvent { e -> if (e.type == KeyEventType.KeyDown && e.key == Key.Escape) { actions.onBack(); true } else false }) {
-        DzTitleBar("Setup · Buddy List", onBack = actions.onBack)
+    val offLanWarning = remember(ui.serverUrl) { ServerUrlPolicy.offLanHttpWarning(ui.serverUrl) }
+    val transportLabel = remember(ui.serverUrl) { ServerUrlPolicy.transportLabel(ui.serverUrl) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Dz.SurfaceAlt)
+            .onPreviewKeyEvent { e ->
+                if (e.type == KeyEventType.KeyDown && e.key == Key.Escape) { actions.onBack(); true } else false
+            },
+    ) {
+        DzTitleBar(
+            title = "Server & Settings",
+            subtitle = "Buddy List v2.0.0",
+            onBack = actions.onBack,
+        )
         val setupState = rememberLazyListState()
-        LazyColumn(Modifier.weight(1f).padding(10.dp).snapBottomEdge(setupState), state = setupState, verticalArrangement = Arrangement.spacedBy(0.dp)) {
-            item { DzCard {
-                Row(verticalAlignment = Alignment.Bottom) {
-                    Column(Modifier.weight(1f).padding(bottom = 4.dp)) {
-                        BasicText("Texting (SMS)", style = Dz.heading)
-                        Spacer(Modifier.size(2.dp))
-                        BasicText(SmsRole.label(ui.smsRole), style = Dz.body.copy(color = if (ui.smsRole == SmsRoleState.DEFAULT) Dz.SmsGreen else Dz.Navy))
+        LazyColumn(
+            modifier = Modifier.weight(1f).padding(10.dp).snapBottomEdge(setupState),
+            state = setupState,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            // 1. BlueBubbles Server & Pre-EPCOT Encryption Check
+            item {
+                DzCard {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        BasicText("BlueBubbles (iMessage)", style = Dz.heading, modifier = Modifier.weight(1f))
+                        val on = ui.imessage == ImessageStatus.LIVE || ui.imessage == ImessageStatus.POLLING
+                        Box(
+                            Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(if (on) Dz.OnlineGreen else if (ui.imessage == ImessageStatus.LOST) Dz.Burgundy else Dz.Muted)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        BasicText(ui.imessage.label, style = Dz.tiny.copy(fontWeight = FontWeight.SemiBold))
                     }
-                    StandingGoofy(56.dp)
-                }
-                GoldRule(1.dp)
-                Spacer(Modifier.size(8.dp))
-                when (ui.smsRole) {
-                    SmsRoleState.NOT_DEFAULT -> {
-                        BasicText("Make Buddy List your default SMS app to send and receive regular texts right here, even without iMessage.", style = Dz.small)
-                        Spacer(Modifier.size(8.dp))
-                        DzButton("Set as Default SMS App", actions.onSetDefaultSms, primary = true)
+                    Spacer(Modifier.height(7.dp))
+
+                    BasicText("Server URL (HTTPS or Tailscale recommended)", style = Dz.small.copy(fontWeight = FontWeight.SemiBold, color = Dz.Ink))
+                    Spacer(Modifier.height(4.dp))
+                    DzField(
+                        value = ui.serverUrl,
+                        onValueChange = actions.onServerUrl,
+                        placeholder = "https://your-mac.ts.net or https://your-server.ngrok.app",
+                        keyboardType = KeyboardType.Uri,
+                    )
+
+                    // Transport security pill
+                    if (transportLabel != null) {
+                        Spacer(Modifier.height(8.dp))
+                        val isSafe = offLanWarning == null
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (isSafe) Dz.SafeBg else Dz.WarningBg)
+                                .border(1.dp, if (isSafe) Dz.OnlineGreen.copy(alpha = 0.4f) else Dz.WarningBorder, RoundedCornerShape(6.dp))
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            BasicText(
+                                text = (if (isSafe) "🔒 " else "⚠ ") + transportLabel,
+                                style = Dz.tiny.copy(
+                                    color = if (isSafe) Dz.SafeInk else Dz.WarningInk,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                            )
+                        }
                     }
-                    SmsRoleState.DEFAULT -> BasicText("New texts arrive in Buddy List and are saved to your phone's message storage.", style = Dz.small)
-                    SmsRoleState.UNAVAILABLE -> BasicText("This device can't send SMS.", style = Dz.small)
-                }
-                if (ui.smsRole != SmsRoleState.UNAVAILABLE && (!ui.smsPermissions || !ui.contactsPermission)) {
-                    Spacer(Modifier.size(8.dp))
-                    BasicText(
-                        if (!ui.smsPermissions) "SMS access isn't allowed yet." else "Allow Contacts so names show and Add Buddy can search your phonebook.",
-                        style = Dz.small.copy(color = Dz.Burgundy),
-                    )
-                    Spacer(Modifier.size(6.dp))
-                    DzButton("Allow SMS & Contacts", actions.onGrantPermissions)
-                }
-            } }
-            item { SetupPart(Part.TOP) {
-                BasicText("iMessage via BlueBubbles", style = Dz.heading)
-                BasicText("Optional. Texting works without it.", style = Dz.small)
-                Spacer(Modifier.size(4.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    val on = ui.imessage == ImessageStatus.LIVE || ui.imessage == ImessageStatus.POLLING
-                    Box(Modifier.size(9.dp).clip(CircleShape).background(if (on) Dz.SmsGreen else if (ui.imessage == ImessageStatus.LOST) Dz.Burgundy else Dz.Muted))
-                    Spacer(Modifier.width(7.dp))
-                    BasicText(ui.imessage.label + (ui.serverSummary?.let { " · $it" } ?: ""), Modifier.weight(1f), style = Dz.body.copy(fontSize = 13.5.sp), maxLines = 3, overflow = TextOverflow.Ellipsis)
-                }
-                Spacer(Modifier.size(8.dp))
-            } }
-            item { SetupPart(Part.MIDDLE) {
-                BasicText("Server address", style = Dz.tiny.copy(color = Dz.Navy, fontWeight = FontWeight.SemiBold))
-                DzField(ui.serverUrl, actions.onServerUrl, "https://your-server.ngrok.app", keyboardType = KeyboardType.Uri)
-                val insecure = ui.serverUrl.isNotBlank() && com.sudocodyk.buddylist.data.BlueBubblesClient.validate(ui.serverUrl) == com.sudocodyk.buddylist.domain.ServerUrlPolicy.HTTPS_REQUIRED
-                if (insecure) {
-                    Spacer(Modifier.size(4.dp))
-                    BasicText(
-                        "Plain http:// only works for servers on your home network or Tailscale. Use this server's https:// address.",
-                        style = Dz.small.copy(color = Dz.Burgundy, fontWeight = FontWeight.SemiBold),
-                    )
-                }
-                Spacer(Modifier.size(6.dp))
-            } }
-            item { SetupPart(Part.MIDDLE) {
-                BasicText("Server password", style = Dz.tiny.copy(color = Dz.Navy, fontWeight = FontWeight.SemiBold))
-                DzField(ui.password, actions.onPassword, "Password", password = true)
-                Spacer(Modifier.size(4.dp))
-            } }
-            item { SetupPart(Part.MIDDLE) {
-                DzCheck(ui.savePassword, "Remember password (encrypted on this phone)", actions.onSavePassword)
-            } }
-            item { SetupPart(Part.MIDDLE) {
-                DzCheck(ui.autoLogin, "Sign on automatically", actions.onAutoLogin)
-            } }
-            item { SetupPart(Part.MIDDLE) {
-                DzCheck(ui.trustSelfSigned, "Trust a self-signed certificate", actions.onTrustSelfSigned)
-            } }
-            item { SetupPart(Part.BOTTOM) {
-                Spacer(Modifier.size(6.dp))
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (ui.imessage == ImessageStatus.OFF) DzButton("Sign On", actions.onSignOn, primary = true)
-                    else {
-                        DzButton("Sign Off", actions.onSignOff)
+
+                    // Clear non-blocking off-LAN plain HTTP warning
+                    if (offLanWarning != null) {
+                        Spacer(Modifier.height(8.dp))
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Dz.WarningBg)
+                                .border(1.5.dp, Dz.WarningBorder, RoundedCornerShape(8.dp))
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            BasicText(
+                                text = "Off-LAN Encryption Warning",
+                                style = Dz.small.copy(color = Dz.WarningInk, fontWeight = FontWeight.SemiBold),
+                            )
+                            BasicText(
+                                text = offLanWarning,
+                                style = Dz.tiny.copy(color = Dz.WarningInk, lineHeight = 16.sp),
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(7.dp))
+                    BasicText("Server Password", style = Dz.small.copy(fontWeight = FontWeight.SemiBold, color = Dz.Ink))
+                    Spacer(Modifier.height(4.dp))
+                    DzField(ui.password, actions.onPassword, "BlueBubbles password", password = true)
+
+                    Spacer(Modifier.height(8.dp))
+                    DzCheck("Remember password (encrypted)", ui.savePassword, actions.onSavePassword)
+                    DzCheck("Sign on automatically", ui.autoLogin, actions.onAutoLogin)
+
+                    if (!ui.serverSummary.isNullOrBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        BasicText(ui.serverSummary, style = Dz.tiny)
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (ui.imessage == ImessageStatus.OFF) DzButton("Sign On", actions.onSignOn, primary = true)
+                        else DzButton("Sign Off", actions.onSignOff)
                         DzButton("Test Connection", actions.onTest)
                     }
                 }
-            } }
-            item { Spacer(Modifier.size(10.dp)) }
-            item { DzCard {
-                BasicText("Your Buddy List", style = Dz.heading)
-                BasicText("${ui.buddyCount} saved " + (if (ui.buddyCount == 1) "buddy" else "buddies") + ", kept on this phone through sign-offs, reconnects and restarts.", style = Dz.small)
-                Spacer(Modifier.size(8.dp))
-                BasicText("Screen name", style = Dz.tiny.copy(color = Dz.Navy, fontWeight = FontWeight.SemiBold))
-                DzField(name, { name = it.take(16) }, "CodyH")
-                Spacer(Modifier.size(6.dp))
-                DzButton("Save Screen Name", { actions.onScreenName(name) }, enabled = name.isNotBlank() && name != ui.screenName)
-                Spacer(Modifier.size(4.dp))
-                DzCheck(ui.notifications, "Notify me about new messages", actions.onNotifications)
-            } }
-            item { Spacer(Modifier.size(10.dp)) }
-            item { DzCard {
-                BasicText("Sounds", style = Dz.heading)
-                DzCheck(ui.sounds, "Play Buddy List sounds", actions.onSounds)
-                ui.soundRows.forEach { s ->
-                    Spacer(Modifier.size(4.dp))
-                    BasicText(s.label + if (s.custom) " (your file)" else "", style = Dz.bodyBold.copy(fontSize = 14.sp))
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        DzButton("Play", { actions.onPlaySound(s.key) }, compact = true)
-                        DzButton("Choose...", { actions.onChooseSound(s.key) }, compact = true)
-                        if (s.custom) DzButton("Reset", { actions.onResetSound(s.key) }, compact = true)
+            }
+
+            // 2. Default SMS & Permissions
+            item {
+                DzCard {
+                    BasicText("SMS & MMS", style = Dz.heading)
+                    Spacer(Modifier.height(4.dp))
+                    BasicText(SmsRole.label(ui.smsRole), style = Dz.small)
+                    Spacer(Modifier.height(8.dp))
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (ui.smsRole == SmsRoleState.NOT_DEFAULT) {
+                            DzButton("Set as Default SMS App", actions.onSetDefaultSms, primary = true)
+                        }
+                        if (!ui.smsPermissions || !ui.contactsPermission) {
+                            DzButton("Grant Permissions", actions.onGrantPermissions)
+                        }
                     }
                 }
-            } }
-            item { Spacer(Modifier.size(10.dp)) }
-            item { BasicText(
-                "Buddy List · Disney Edition. A fan-made messenger for Cody's phone. Not affiliated with Disney, AOL, Apple or BlueBubbles.",
-                Modifier.padding(horizontal = 6.dp, vertical = 4.dp), style = Dz.tiny,
-            ) }
+            }
+
+            // 3. Sounds (Classic AIM door sounds + Dan's Disney Chime)
+            item {
+                DzCard {
+                    BasicText("Sounds & Alerts", style = Dz.heading)
+                    Spacer(Modifier.height(6.dp))
+                    DzCheck("Play sounds (AIM doors + Dan's Disney chime)", ui.sounds, actions.onSounds)
+                    DzCheck("Notifications when in background", ui.notifications, actions.onNotifications)
+                    Spacer(Modifier.height(6.dp))
+                    ui.soundRows.forEach { row ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            BasicText(row.label, style = Dz.small.copy(color = Dz.Ink), modifier = Modifier.weight(1f))
+                            DzButton("Play", { actions.onPlaySound(row.key) })
+                            Spacer(Modifier.width(6.dp))
+                            DzButton(if (row.custom) "Change" else "Custom", { actions.onChooseSound(row.key) })
+                            if (row.custom) {
+                                Spacer(Modifier.width(6.dp))
+                                DzButton("Reset", { actions.onResetSound(row.key) })
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. Profile & Durable Buddy List
+            item {
+                DzCard {
+                    BasicText("Profile & Saved Buddies", style = Dz.heading)
+                    Spacer(Modifier.height(6.dp))
+                    BasicText("Your Name", style = Dz.small.copy(color = Dz.Ink, fontWeight = FontWeight.SemiBold))
+                    Spacer(Modifier.height(4.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        DzField(name, { name = it }, "Cody", modifier = Modifier.weight(1f))
+                        Spacer(Modifier.width(8.dp))
+                        DzButton("Save", { actions.onScreenName(name) }, primary = true)
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    BasicText(
+                        text = ui.buddyCount.toString() + " pinned buddies backed up automatically.",
+                        style = Dz.tiny,
+                    )
+                }
+            }
         }
     }
 }
 
-/** Disney Edition message box. */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun DzDialog(title: String, message: String, buttons: List<Pair<String, () -> Unit>>, onDismiss: () -> Unit) {
+fun DzDialog(
+    title: String,
+    message: String,
+    buttons: List<Pair<String, () -> Unit>>,
+    onDismiss: () -> Unit,
+) {
     DzSheet(title, onDismiss) {
-        Column(Modifier.padding(14.dp)) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             BasicText(message, style = Dz.body)
-            Spacer(Modifier.size(12.dp))
-            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                buttons.forEachIndexed { i, (label, act) -> DzButton(label, act, primary = i == 0) }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                buttons.forEachIndexed { idx, (label, action) ->
+                    if (idx > 0) Spacer(Modifier.width(8.dp))
+                    DzButton(label, action, primary = idx == buttons.lastIndex)
+                }
             }
         }
     }
-}
-
-private enum class Part { TOP, MIDDLE, BOTTOM }
-
-/** One slice of a settings card. Splitting a card into slices lets the Setup list hide a whole slice instead of cutting it at the screen edge. */
-@Composable
-private fun SetupPart(part: Part, content: @Composable ColumnScope.() -> Unit) {
-    val r = 9.dp
-    val shape = when (part) {
-        Part.TOP -> RoundedCornerShape(topStart = r, topEnd = r)
-        Part.BOTTOM -> RoundedCornerShape(bottomStart = r, bottomEnd = r)
-        Part.MIDDLE -> RoundedCornerShape(0.dp)
-    }
-    val edge = Dz.PaperEdge
-    Column(
-        Modifier.fillMaxWidth().clip(shape).background(Dz.Paper)
-            .drawBehind {
-                val w = 1.dp.toPx()
-                val rr = r.toPx()
-                val h = size.height
-                val wd = size.width
-                drawLine(edge, Offset(w / 2, 0f), Offset(w / 2, h), w)
-                drawLine(edge, Offset(wd - w / 2, 0f), Offset(wd - w / 2, h), w)
-                if (part == Part.TOP) {
-                    drawLine(edge, Offset(rr, w / 2), Offset(wd - rr, w / 2), w)
-                    drawArc(edge, 180f, 90f, false, Offset(w / 2, w / 2), androidx.compose.ui.geometry.Size(2 * rr, 2 * rr), style = androidx.compose.ui.graphics.drawscope.Stroke(w))
-                    drawArc(edge, 270f, 90f, false, Offset(wd - 2 * rr - w / 2, w / 2), androidx.compose.ui.geometry.Size(2 * rr, 2 * rr), style = androidx.compose.ui.graphics.drawscope.Stroke(w))
-                }
-                if (part == Part.BOTTOM) {
-                    drawLine(edge, Offset(rr, h - w / 2), Offset(wd - rr, h - w / 2), w)
-                    drawArc(edge, 90f, 90f, false, Offset(w / 2, h - 2 * rr - w / 2), androidx.compose.ui.geometry.Size(2 * rr, 2 * rr), style = androidx.compose.ui.graphics.drawscope.Stroke(w))
-                    drawArc(edge, 0f, 90f, false, Offset(wd - 2 * rr - w / 2, h - 2 * rr - w / 2), androidx.compose.ui.geometry.Size(2 * rr, 2 * rr), style = androidx.compose.ui.graphics.drawscope.Stroke(w))
-                }
-            }
-            .padding(
-                start = 12.dp, end = 12.dp,
-                top = if (part == Part.TOP) 9.dp else 0.dp,
-                bottom = if (part == Part.BOTTOM) 9.dp else 0.dp,
-            ),
-        content = content,
-    )
 }

@@ -173,9 +173,11 @@ fun AppRoot(vm: BuddyViewModel) {
                             onLoadOlder = { vm.loadOlderUnified(key) },
                             onAttachment = vm::openAttachment,
                             onPickImage = if (guid != null) ({ imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }) else null,
+                            onEnsureVideoPoster = vm::ensureVideoPoster,
                         ),
                         imageLoader = vm.imageLoader ?: vm.localImageLoader,
                         imageUrl = { a -> if (a.guid.startsWith("content://")) a.guid else vm.client?.attachmentUrl(a.guid, width = 480) },
+                        videoPosterUrl = { a -> vm.videoPosters[a.guid] },
                     )
                     BackHandler { vm.goHome() }
                 }

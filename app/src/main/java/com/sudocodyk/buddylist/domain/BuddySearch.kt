@@ -93,7 +93,9 @@ object UnifiedTranscript {
     }
 
     fun merge(bb: List<Message>, sms: List<SmsMessage>, pending: List<SmsMessage>, chatKey: String): List<Message> {
-        val all = bb + (sms + stillPending(pending, sms)).map { fromSms(it, chatKey) }
-        return all.sortedBy { if (it.dateCreated > 0) it.dateCreated else Long.MAX_VALUE }
+        val all = MessageDeduplicator.deduplicateDisplay(bb) + (sms + stillPending(pending, sms)).map { fromSms(it, chatKey) }
+        return MessageDeduplicator.deduplicateDisplay(
+            all.sortedBy { if (it.dateCreated > 0) it.dateCreated else Long.MAX_VALUE }
+        )
     }
 }

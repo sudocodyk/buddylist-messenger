@@ -1,8 +1,25 @@
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+val releaseKeystoreProps = Properties().apply {
+    val candidates = listOf(
+        rootProject.file("keystore.properties"),
+        file("/workspace/sidekick2-keys/keystore.properties"),
+    )
+    candidates.firstOrNull { it.exists() }?.let { f ->
+        FileInputStream(f).use { load(it) }
+    }
+}
+
+fun releaseSigningProp(propKey: String, envKey: String): String? =
+    System.getenv(envKey)?.takeIf { it.isNotBlank() }
+        ?: releaseKeystoreProps.getProperty(propKey)?.takeIf { it.isNotBlank() }
 
 android {
     namespace = "com.sudocodyk.buddylist"
@@ -12,19 +29,27 @@ android {
         applicationId = "com.sudocodyk.buddylist"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "2.0.0"
         vectorDrawables { useSupportLibrary = true }
     }
 
     signingConfigs {
-        // A fixed, public, throwaway debug key checked into the repo so every CI build is
-        // signed with the same certificate. That lets new APKs install as in-place updates.
+        // A fixed, public, throwaway debug key checked into the repo so debug CI builds share a cert.
         getByName("debug") {
             storeFile = file("debug.keystore")
             storePassword = "android"
             keyAlias = "androiddebugkey"
             keyPassword = "android"
+        }
+        create("release") {
+            val ksPath = releaseSigningProp("storeFile", "KEYSTORE_FILE")
+            if (ksPath != null) {
+                storeFile = if (ksPath.startsWith("/")) file(ksPath) else rootProject.file(ksPath)
+            }
+            storePassword = releaseSigningProp("storePassword", "KEYSTORE_PASSWORD")
+            keyAlias = releaseSigningProp("keyAlias", "KEY_ALIAS")
+            keyPassword = releaseSigningProp("keyPassword", "KEY_PASSWORD")
         }
     }
 
@@ -33,7 +58,12 @@ android {
             signingConfig = signingConfigs.getByName("debug")
         }
         release {
-            isMinifyEnabled = false
+            val rel = signingConfigs.getByName("release")
+            if (rel.storeFile?.exists() == true) {
+                signingConfig = rel
+            }
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
@@ -65,6 +95,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
+    implementation("androidx.exifinterface:exifinterface:1.3.7")
 
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")

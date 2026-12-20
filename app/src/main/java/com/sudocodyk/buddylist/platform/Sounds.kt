@@ -18,6 +18,7 @@ class Sounds(private val context: Context) {
         DOOR_CLOSE("door_close", "Buddy signs off", "door slamming"),
         IM_RECEIVE("im_receive", "IM received", "incoming message"),
         IM_SEND("im_send", "IM sent", "outgoing message"),
+        DISNEY_CHIME("disney_chime", "Dan's Disney chime", "special chime for Dan"),
     }
 
     private val attrs = AudioAttributes.Builder()
@@ -32,6 +33,7 @@ class Sounds(private val context: Context) {
         Fx.DOOR_CLOSE to pool.load(context, R.raw.door_close, 1),
         Fx.IM_RECEIVE to pool.load(context, R.raw.im_receive, 1),
         Fx.IM_SEND to pool.load(context, R.raw.im_send, 1),
+        Fx.DISNEY_CHIME to pool.load(context, R.raw.disney_chime, 1),
     )
 
     private var player: MediaPlayer? = null
@@ -116,6 +118,12 @@ class Sounds(private val context: Context) {
     }
 
     companion object {
+        /** Dan gets the special Disney chime instead of the classic AIM door sound. */
+        fun isSpecialChimeBuddy(name: String?): Boolean {
+            if (name.isNullOrBlank()) return false
+            return Regex("\\bdan\\b", RegexOption.IGNORE_CASE).containsMatchIn(name.trim())
+        }
+
         const val MAX_BYTES = 5_000_000L
         const val MAX_MS = 10_000
     }

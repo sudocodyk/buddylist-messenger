@@ -86,4 +86,52 @@ object ServerUrlPolicy {
         return (v and 0xfe00) == 0xfc00 ||  // unique local fc00::/7 (Tailscale uses fd7a:115c:a1e0::/48)
             (v and 0xffc0) == 0xfe80        // link-local fe80::/10
     }
+
+    /** True when [rawHost] is a Tailscale MagicDNS name or Tailscale CGNAT/ULA IP. */
+    fun isTailscaleHost(rawHost: String?): Boolean {
+        var host = rawHost?.trim()?.lowercase()?.trimEnd('.') ?: return false
+        if (host.startsWith("[") && host.endsWith("]")) host = host.substring(1, host.length - 1)
+        if (host.endsWith(".ts.net")) return true
+        parseIpv4(host)?.let { return it[0] == 100 && it[1] in 64..127 }
+        if (host.startsWith("fd7a:115c:a1e0:")) return true
+        return false
+    }
+
+    /**
+     * Non-blocking warning text for Settings when a non-LAN plain http:// URL is entered.
+     * Returns null when the URL is empty, uses https://, is on Tailscale, or is a home LAN address.
+     */
+    fun offLanHttpWarning(rawUrl: String): String? {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return null
+        val lower = trimmed.lowercase()
+        val scheme = when {
+            lower.startsWith("https://") -> "https"
+            lower.startsWith("http://") -> "http"
+            else -> return null
+        }
+        val afterScheme = trimmed.substringAfter("://")
+        val authority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+        val host = if (authority.startsWith("[")) authority.substringBefore("]") + "]" else authority.substringBefore(':')
+        if (scheme == "https") return null
+        if (isLocalHost(host)) return null
+        return "Unencrypted off-LAN connection: plain http:// outside your home Wi-Fi exposes your BlueBubbles password. Switch to https:// or connect over Tailscale (*.ts.net / 100.x.y.z) before EPCOT."
+    }
+
+    /** Short status badge describing the configured server URL's transport security. */
+    fun transportLabel(rawUrl: String): String? {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return null
+        val lower = trimmed.lowercase()
+        val afterScheme = trimmed.substringAfter("://", trimmed)
+        val authority = afterScheme.substringBefore('/').substringBefore('?')
+        val host = if (authority.startsWith("[")) authority.substringBefore("]") + "]" else authority.substringBefore(':')
+        return when {
+            isTailscaleHost(host) -> "Encrypted via Tailscale"
+            lower.startsWith("https://") -> "Encrypted via HTTPS"
+            lower.startsWith("http://") && isLocalHost(host) -> "Home LAN only (http://)"
+            lower.startsWith("http://") -> "Unencrypted off-LAN (http://)"
+            else -> null
+        }
+    }
 }

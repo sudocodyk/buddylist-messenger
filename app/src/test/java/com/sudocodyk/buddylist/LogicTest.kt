@@ -155,7 +155,7 @@ class LogicTest {
 
     @Test fun soundEventsHaveUniqueKeysMatchingRawResources() {
         val keys = com.sudocodyk.buddylist.platform.Sounds.Fx.entries.map { it.key }
-        assertEquals(4, keys.toSet().size)
-        assertEquals(setOf("door_open", "door_close", "im_receive", "im_send"), keys.toSet())
+        assertEquals(5, keys.toSet().size)
+        assertEquals(setOf("door_open", "door_close", "im_receive", "im_send", "disney_chime"), keys.toSet())
     }
 }

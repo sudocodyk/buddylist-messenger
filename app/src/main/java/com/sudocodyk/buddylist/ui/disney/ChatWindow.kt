@@ -123,6 +123,7 @@ fun ChatWindow(
     imageUrl: (Attachment) -> String? = { null },
     videoPosterUrl: (Attachment) -> String? = { null },
     videoPosterDeferred: (Attachment) -> Boolean = { false },
+    isUnmetered: Boolean = false,
 ) {
     var field by remember(ui.key) { mutableStateOf(TextFieldValue(ui.draft, TextRange(ui.draft.length))) }
     val listState = rememberLazyListState()
@@ -301,6 +302,7 @@ fun ChatWindow(
                                     imageUrl = imageUrl,
                                     videoPosterUrl = videoPosterUrl,
                                     videoPosterDeferred = videoPosterDeferred,
+                                    isUnmetered = isUnmetered,
                                     onAttachment = actions.onAttachment,
                                     onEnsureVideoPoster = actions.onEnsureVideoPoster,
                                     onRetry = actions.onRetry,
@@ -425,6 +427,7 @@ private fun MessageBubbleRow(
     imageUrl: (Attachment) -> String?,
     videoPosterUrl: (Attachment) -> String?,
     videoPosterDeferred: (Attachment) -> Boolean,
+    isUnmetered: Boolean,
     onAttachment: (Attachment) -> Unit,
     onEnsureVideoPoster: (Attachment) -> Unit,
     onRetry: (Message) -> Unit,
@@ -477,7 +480,9 @@ private fun MessageBubbleRow(
                     val isImg = a.isImage || MediaPolicy.isHeicOrHeif(a.mimeType, a.transferName)
                     when {
                         isVid -> {
-                            LaunchedEffect(a.guid) { onEnsureVideoPoster(a) }
+                            // Re-runs when the phone moves to an unmetered network (Wi-Fi), so a poster
+                            // deferred on cellular loads automatically once Wi-Fi is back.
+                            LaunchedEffect(a.guid, isUnmetered) { onEnsureVideoPoster(a) }
                             val posterPath = videoPosterUrl(a)
                             VideoAttachmentBubble(
                                 attachment = a,

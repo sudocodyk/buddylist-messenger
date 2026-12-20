@@ -75,6 +75,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 import java.io.File
 
@@ -459,7 +462,37 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
         return (conv.imessageGuid?.let { loadingHistory[it] } == true) || (conv.smsThreadId?.let { smsLoadingOlder[it] } == true)
     }
 
+    private val _unmeteredNetwork = MutableStateFlow(false)
+    /** True while the active network is unmetered (Wi-Fi/ethernet). Drives deferred video poster retries. */
+    val unmeteredNetwork: StateFlow<Boolean> = _unmeteredNetwork.asStateFlow()
+    private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
+
+    private fun connectivityManager(): android.net.ConnectivityManager? =
+        getApplication<Application>().getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+
+    private fun refreshUnmetered() {
+        _unmeteredNetwork.value = isNetworkUnmetered(getApplication())
+    }
+
+    private fun observeNetwork() {
+        refreshUnmetered()
+        val cm = connectivityManager() ?: return
+        val cb = object : android.net.ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: android.net.Network) = refreshUnmetered()
+            override fun onLost(network: android.net.Network) = refreshUnmetered()
+            override fun onCapabilitiesChanged(network: android.net.Network, caps: android.net.NetworkCapabilities) = refreshUnmetered()
+        }
+        try {
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        } catch (_: Throwable) {
+            networkCallback = null
+        }
+    }
+
+
     init {
+        observeNetwork()
         buddyApp.onForeground = { viewModelScope.launch { onAppForeground() } }
         if (!book.migratedLegacy) updateBook { BuddyBookOps.migrateLegacy(it, local.assignments, local.aliases, System.currentTimeMillis()) }
         refreshSmsState()
@@ -1277,6 +1310,8 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
     var pendingShare: String? = null
 
     override fun onCleared() {
+        networkCallback?.let { cb -> runCatching { connectivityManager()?.unregisterNetworkCallback(cb) } }
+        networkCallback = null
         sms.unobserve(smsObserver)
         realtime?.disconnect()
         sounds.release()

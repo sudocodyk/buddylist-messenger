@@ -43,13 +43,32 @@ object MessageDeduplicator {
         return abs(a.dateCreated - b.dateCreated) <= windowMs
     }
 
+    /**
+     * A stale optimistic copy: a local temp bubble that is no longer in flight (e.g. sendText returned
+     * null and the bubble was marked CONFIRMED while it still carries its temp guid).
+     */
+    private fun isStaleOptimistic(m: Message): Boolean =
+        isOptimisticGuid(m.guid) && m.localState != Message.LocalState.SENDING
+
     private fun isEchoOfOptimistic(existing: Message, incoming: Message): Boolean {
         if (!existing.isFromMe || !incoming.isFromMe) return false
         // Match either direction: existing is optimistic & incoming is confirmed server echo,
         // or existing is confirmed server echo & incoming is a stale optimistic bubble.
         val oneOptimistic = isOptimistic(existing) != isOptimistic(incoming)
         if (!oneOptimistic) return false
+        // A bubble that is still SENDING is a live, intentional send. Its own echo is reconciled in
+        // mergeSingle (by tempGuid, or by content against the in-flight bubble). It must never be
+        // swallowed on display by an earlier confirmed message with the same text, which is what
+        // made an intentional second identical send briefly disappear.
+        val optimistic = if (isOptimistic(existing)) existing else incoming
+        if (optimistic.localState == Message.LocalState.SENDING) return false
         return sameContent(existing, incoming) && withinWindow(existing, incoming)
+    }
+
+    /** True when [confirmed] is the server copy that carries [optimistic]'s temp guid. */
+    private fun linkedByTempGuid(optimistic: Message, confirmed: Message): Boolean {
+        val t = confirmed.tempGuid?.takeIf { it.isNotBlank() } ?: return false
+        return t == optimistic.guid || t == optimistic.tempGuid
     }
 
     /**
@@ -67,7 +86,24 @@ object MessageDeduplicator {
             idx = list.indexOfFirst { !it.tempGuid.isNullOrBlank() && it.tempGuid == m.guid }
         }
         // 3. Optimistic outgoing bubble matched against confirmed server echo (even if localState was already CONFIRMED)
-        if (idx < 0 && m.isFromMe) {
+        if (idx < 0 && m.isFromMe && !isOptimistic(m)) {
+            // Incoming confirmed server echo: pair it 1-to-1 with ONE pending optimistic bubble.
+            // Prefer a bubble explicitly linked by tempGuid, then the oldest in-flight (SENDING) bubble
+            // with the same content, then a stale temp bubble. Older confirmed sends are never candidates,
+            // so two intentional identical sends stay two messages.
+            idx = list.indexOfFirst { it.isFromMe && isOptimistic(it) && linkedByTempGuid(it, m) }
+            if (idx < 0) {
+                idx = list.indexOfFirst {
+                    it.isFromMe && it.localState == Message.LocalState.SENDING &&
+                        sameContent(it, m) && withinWindow(it, m)
+                }
+            }
+            if (idx < 0) {
+                idx = list.indexOfFirst {
+                    it.isFromMe && isStaleOptimistic(it) && sameContent(it, m) && withinWindow(it, m)
+                }
+            }
+        } else if (idx < 0 && m.isFromMe) {
             idx = list.indexOfLast { isEchoOfOptimistic(it, m) }
         }
 

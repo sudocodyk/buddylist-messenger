@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -144,6 +145,7 @@ fun AppRoot(vm: BuddyViewModel) {
                         }
                     }
                     val away = vm.local.activeAway
+                    val unmeteredNetwork by vm.unmeteredNetwork.collectAsState()
                     ChatWindow(
                         ChatUi(
                             key = key,
@@ -179,6 +181,7 @@ fun AppRoot(vm: BuddyViewModel) {
                         imageUrl = { a -> if (a.guid.startsWith("content://")) a.guid else vm.client?.attachmentUrl(a.guid, width = 480) },
                         videoPosterUrl = { a -> vm.videoPosters[a.guid] },
                         videoPosterDeferred = { a -> vm.deferredVideoPosters[a.guid] == true },
+                        isUnmetered = unmeteredNetwork,
                     )
                     BackHandler { vm.goHome() }
                 }

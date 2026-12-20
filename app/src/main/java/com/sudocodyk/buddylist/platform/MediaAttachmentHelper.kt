@@ -197,8 +197,11 @@ object MediaAttachmentHelper {
 
         val ok = when (plan) {
             MediaPolicy.VideoPlan.REMUX_TO_MP4 -> remuxToMp4(sourceFile, mp4File)
+            // No remux fallback here: this plan only applies on devices without an HEVC decoder,
+            // where a remuxed HEVC MP4 would be just as unplayable (and a timed-out transcode
+            // should hand back the original file cleanly).
             MediaPolicy.VideoPlan.TRANSCODE_TO_H264_MP4 ->
-                transcodeVideoToH264Mp4(sourceFile, mp4File) || remuxToMp4(sourceFile, mp4File)
+                transcodeVideoToH264Mp4(sourceFile, mp4File)
             MediaPolicy.VideoPlan.PLAY_DIRECT -> false
         }
         return if (ok && mp4File.exists() && mp4File.length() > 0L) {
@@ -231,11 +234,12 @@ object MediaAttachmentHelper {
     private fun remuxToMp4(input: File, output: File): Boolean {
         val extractor = MediaExtractor()
         var muxer: MediaMuxer? = null
-        return try {
+        var succeeded = false
+        return         try {
             extractor.setDataSource(input.absolutePath)
             muxer = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             val trackMap = HashMap<Int, Int>()
-            var maxBuf = 256 * 1024
+            val declaredSizes = ArrayList<Int>()
             for (i in 0 until extractor.trackCount) {
                 val fmt = extractor.getTrackFormat(i)
                 val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
@@ -243,7 +247,7 @@ object MediaAttachmentHelper {
                     extractor.selectTrack(i)
                     trackMap[i] = muxer.addTrack(fmt)
                     if (fmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
-                        maxBuf = maxOf(maxBuf, fmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
+                        runCatching { fmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) }.getOrNull()?.let { declaredSizes += it }
                     }
                     if (mime.startsWith("video/") && fmt.containsKey(MediaFormat.KEY_ROTATION)) {
                         muxer.setOrientationHint(fmt.getInteger(MediaFormat.KEY_ROTATION))
@@ -252,7 +256,8 @@ object MediaAttachmentHelper {
             }
             if (trackMap.isEmpty()) return false
             muxer.start()
-            val buf = ByteBuffer.allocate(maxBuf)
+            // At least 2 MB so big 4K keyframes fit even when KEY_MAX_INPUT_SIZE is absent or small.
+            var buf = ByteBuffer.allocate(MediaPolicy.remuxBufferSize(declaredSizes))
             val info = MediaCodec.BufferInfo()
             while (true) {
                 val srcTrack = extractor.sampleTrackIndex
@@ -263,7 +268,29 @@ object MediaAttachmentHelper {
                     continue
                 }
                 info.offset = 0
-                info.size = extractor.readSampleData(buf, 0)
+                // Read the sample, growing the buffer if it does not fit (sample stays unread on failure).
+                var size = -1
+                while (true) {
+                    buf.clear()
+                    // API 28+: ask the sample size first so an oversized keyframe never gets truncated.
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        val needed = runCatching { extractor.sampleSize }.getOrDefault(-1L)
+                        while (needed > buf.capacity()) {
+                            val grown = MediaPolicy.grownRemuxBufferSize(buf.capacity()) ?: return false
+                            buf = ByteBuffer.allocate(grown)
+                        }
+                    }
+                    val tooSmall = try {
+                        size = extractor.readSampleData(buf, 0)
+                        size > buf.capacity()
+                    } catch (_: IllegalArgumentException) {
+                        true
+                    }
+                    if (!tooSmall) break
+                    val grown = MediaPolicy.grownRemuxBufferSize(buf.capacity()) ?: return false
+                    buf = ByteBuffer.allocate(grown)
+                }
+                info.size = size
                 if (info.size < 0) break
                 info.presentationTimeUs = extractor.sampleTime
                 info.flags = extractor.sampleFlags
@@ -271,13 +298,20 @@ object MediaAttachmentHelper {
                 extractor.advance()
             }
             muxer.stop()
+            succeeded = true
             true
         } catch (_: Throwable) {
             false
         } finally {
             try { muxer?.release() } catch (_: Throwable) {}
             try { extractor.release() } catch (_: Throwable) {}
+            if (!succeeded) deletePartial(output)
         }
+    }
+
+    /** Removes a partial/failed MP4 output right away so it never lingers in the cache. */
+    private fun deletePartial(output: File) {
+        try { if (output.exists()) output.delete() } catch (_: Throwable) {}
     }
 
     /** Cache directories for normalized media, capped together at [MediaPolicy.MEDIA_CACHE_MAX_BYTES]. */
@@ -316,7 +350,8 @@ object MediaAttachmentHelper {
         var decoder: MediaCodec? = null
         var encoder: MediaCodec? = null
         var muxer: MediaMuxer? = null
-        return try {
+        var succeeded = false
+        return         try {
             extractor.setDataSource(input.absolutePath)
             var videoTrack = -1
             var videoFormat: MediaFormat? = null
@@ -333,7 +368,7 @@ object MediaAttachmentHelper {
                     audioFormat = fmt
                 }
             }
-            if (videoTrack < 0 || videoFormat == null) return false
+            if (videoTrack < 0 || videoFormat == null) return failTranscode()
             extractor.selectTrack(videoTrack)
 
             val width = videoFormat.getInteger(MediaFormat.KEY_WIDTH)
@@ -391,7 +426,7 @@ object MediaAttachmentHelper {
             while (!encodeDone) {
                 val now = android.os.SystemClock.elapsedRealtime()
                 if (now - startedAt > wallLimitMs || now - lastProgressAt > stallLimitMs) {
-                    return false
+                    return failTranscode()
                 }
                 var progressed = false
 
@@ -496,17 +531,22 @@ object MediaAttachmentHelper {
             }
 
             if (muxerStarted) muxer.stop()
-            muxerStarted && framesWritten > 0
+            succeeded = muxerStarted && framesWritten > 0
+            if (succeeded) true else failTranscode()
         } catch (_: Throwable) {
-            false
+            failTranscode()
         } finally {
             try { decoder?.stop(); decoder?.release() } catch (_: Throwable) {}
             try { encoder?.stop(); encoder?.release() } catch (_: Throwable) {}
             try { muxer?.release() } catch (_: Throwable) {}
             try { extractor.release() } catch (_: Throwable) {}
             try { audioExtractor.release() } catch (_: Throwable) {}
+            // Timeout, stall, or any failure: drop the partial MP4 immediately.
+            if (!succeeded) deletePartial(output)
         }
     }
+
+    private fun failTranscode(): Boolean = false
 
     /** Copies the source audio track's compressed samples into [muxer] unchanged. */
     private fun copyAudioTrack(audioExtractor: MediaExtractor, input: File, audioTrack: Int, muxer: MediaMuxer, muxAudioTrack: Int) {

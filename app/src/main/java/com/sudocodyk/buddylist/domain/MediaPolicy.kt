@@ -130,6 +130,30 @@ object MediaPolicy {
         }
     }
 
+    // ---- Video remux sample buffer (L-c) -----------------------------------------------------------
+
+    /** Floor for the remux sample buffer: large enough for 4K iPhone HEVC/H.264 keyframes. */
+    const val REMUX_MIN_BUFFER_BYTES = 2 * 1024 * 1024
+
+    /** Upper bound when growing the buffer for an oversized sample (guards against OOM). */
+    const val REMUX_MAX_BUFFER_BYTES = 64 * 1024 * 1024
+
+    /**
+     * Initial remux buffer size: at least 2 MB, or the largest declared KEY_MAX_INPUT_SIZE
+     * (when present and bigger). The old 256 KB default failed on 4K keyframes.
+     */
+    fun remuxBufferSize(declaredMaxInputSizes: List<Int>): Int {
+        val declared = declaredMaxInputSizes.filter { it > 0 }.maxOrNull() ?: 0
+        return maxOf(REMUX_MIN_BUFFER_BYTES, declared)
+    }
+
+    /** Next buffer size after a sample did not fit: double it, capped; null when already at the cap. */
+    fun grownRemuxBufferSize(current: Int): Int? {
+        if (current >= REMUX_MAX_BUFFER_BYTES) return null
+        val doubled: Long = if (current <= 0) REMUX_MIN_BUFFER_BYTES.toLong() else current.toLong() * 2
+        return minOf(doubled, REMUX_MAX_BUFFER_BYTES.toLong()).toInt()
+    }
+
     // ---- Normalized-media cache cap (LRU) ---------------------------------------------------------
 
     const val MEDIA_CACHE_MAX_BYTES = 150L * 1024 * 1024

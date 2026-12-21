@@ -290,7 +290,8 @@ fun BuddyListHome(ui: HomeUi, actions: HomeActions) {
             modifier = Modifier
                 .fillMaxWidth()
                 .background(Dz.SurfaceAlt)
-                .padding(horizontal = 14.dp, vertical = 5.dp),
+                // v2.0.2: breathing room above the Titan 2 Elite's bottom edge and rounded corners.
+                .padding(start = 16.dp, end = 16.dp, top = 7.dp, bottom = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             BasicText(

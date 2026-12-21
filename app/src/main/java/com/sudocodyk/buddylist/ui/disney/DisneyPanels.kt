@@ -359,8 +359,9 @@ fun SetupScreen(ui: SetupUi, actions: SetupActions) {
     ) {
         DzTitleBar(
             title = "Server & Settings",
-            subtitle = "Buddy List v2.0.1",
+            subtitle = "Buddy List v2.0.2",
             onBack = actions.onBack,
+            extendBehindStatusBar = true,
         )
         val setupState = rememberLazyListState()
         LazyColumn(

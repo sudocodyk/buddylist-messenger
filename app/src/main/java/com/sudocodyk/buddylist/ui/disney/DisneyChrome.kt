@@ -2,6 +2,17 @@ package com.sudocodyk.buddylist.ui.disney
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import kotlin.math.roundToInt
+import androidx.compose.ui.res.imageResource
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.runtime.remember
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -68,19 +79,42 @@ fun DisneySorcererBanner(
     bermLabel: String?,
     onBermClick: () -> Unit,
 ) {
+    // v2.0.2: full-bleed night sky. The 3:1 painting keeps its exact size and framing, and the banner grows
+    // upward by the status-bar / camera-cutout inset; that strip continues the painting's top edge upward
+    // (softly stretched sky), so there is no flat slab or hard cutoff under the status bar.
+    val density = LocalDensity.current
+    val topInsetPx = WindowInsets.safeDrawing.getTop(density)
+    val sky = androidx.compose.ui.graphics.ImageBitmap.imageResource(R.drawable.disney_sorcerer_mickey)
     Column(Modifier.fillMaxWidth()) {
         Box(
             Modifier
                 .fillMaxWidth()
-                .aspectRatio(3f)
-                .background(Dz.NavyDeep),
+                .layout { measurable, constraints ->
+                    val w = constraints.maxWidth
+                    val h = (w / 3f).roundToInt() + topInsetPx
+                    val p = measurable.measure(androidx.compose.ui.unit.Constraints.fixed(w, h))
+                    layout(w, h) { p.place(0, 0) }
+                }
+                .background(Dz.NavyDeep)
+                .drawBehind {
+                    if (topInsetPx > 0) {
+                        drawImage(
+                            image = sky,
+                            srcOffset = androidx.compose.ui.unit.IntOffset(0, 0),
+                            srcSize = androidx.compose.ui.unit.IntSize(sky.width, 3),
+                            dstOffset = androidx.compose.ui.unit.IntOffset(0, 0),
+                            dstSize = androidx.compose.ui.unit.IntSize(size.width.roundToInt(), topInsetPx + 1),
+                            filterQuality = androidx.compose.ui.graphics.FilterQuality.Low,
+                        )
+                    }
+                },
         ) {
             Image(
                 painter = painterResource(R.drawable.disney_sorcerer_mickey),
                 contentDescription = "Sorcerer Mickey",
                 contentScale = ContentScale.Crop,
                 alignment = Alignment.CenterEnd,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().aspectRatio(3f),
             )
             // Soft readability gradient only behind the left text column, never touching Mickey on the right
             Box(
@@ -277,9 +311,20 @@ fun DzTitleBar(
     title: String,
     subtitle: String? = null,
     onBack: (() -> Unit)? = null,
+    /** v2.0.2: full-screen pages draw the bar's blue up behind the status bar / cutout. Sheets leave this off. */
+    extendBehindStatusBar: Boolean = false,
     trailing: (@Composable RowScope.() -> Unit)? = null,
 ) {
-    Column(Modifier.fillMaxWidth()) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .then(
+                if (extendBehindStatusBar) Modifier
+                    .background(Brush.verticalGradient(listOf(Dz.AimBlue, Dz.AimBlueDeep)))
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
+                else Modifier,
+            ),
+    ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()

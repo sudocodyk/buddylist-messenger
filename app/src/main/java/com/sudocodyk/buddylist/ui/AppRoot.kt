@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -99,7 +101,14 @@ fun AppRoot(vm: BuddyViewModel) {
         else -> ImessageStatus.OFF
     }
 
-    Box(Modifier.fillMaxSize().background(Dz.NavyDeep).windowInsetsPadding(WindowInsets.safeDrawing)) {
+    // v2.0.2: no top inset here. Each screen draws its own top (the Sorcerer Mickey night sky on the Buddy List,
+    // the blue title bars elsewhere) edge to edge behind the transparent status bar / camera cutout.
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Dz.NavyDeep)
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)),
+    ) {
         when (vm.route) {
             Route.HOME -> BuddyListHome(
                 HomeUi(

@@ -6,6 +6,11 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
@@ -165,7 +170,13 @@ fun ChatWindow(
             },
     ) {
         // 1. Clean iMessage-style chat header with AIM-blue accent strip
-        Column(Modifier.fillMaxWidth()) {
+        // v2.0.2: the header's background continues up behind the status bar / camera cutout.
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .background(Dz.SurfaceAlt)
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)),
+        ) {
             Box(Modifier.fillMaxWidth().height(3.dp).background(Dz.AimBlue))
             Row(
                 modifier = Modifier
@@ -325,7 +336,8 @@ fun ChatWindow(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(Dz.SurfaceAlt)
-                .padding(horizontal = 10.dp, vertical = 8.dp),
+                // v2.0.2: breathing room above the bottom edge / rounded corners (keyboard handled by AppRoot).
+                .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp),
         ) {
             if (ui.channel == Channel.SMS && field.text.isNotEmpty()) {
                 BasicText(

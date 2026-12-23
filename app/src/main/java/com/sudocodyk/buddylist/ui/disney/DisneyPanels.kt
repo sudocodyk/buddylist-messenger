@@ -46,7 +46,11 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
+import coil.ImageLoader
+import coil.compose.AsyncImage
+import java.io.File
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.sudocodyk.buddylist.domain.AwayMessage
@@ -544,6 +548,121 @@ fun DzDialog(
                 buttons.forEachIndexed { idx, (label, action) ->
                     if (idx > 0) Spacer(Modifier.width(8.dp))
                     DzButton(label, action, primary = idx == buttons.lastIndex)
+                }
+            }
+        }
+    }
+}
+
+data class ShareBuddyTarget(
+    val key: String,
+    val name: String,
+    val subtitle: String,
+    val pinned: Boolean,
+)
+
+/**
+ * Two-tap Share-to-Buddy-List picker: shows a preview of the shared photo at the top and lists
+ * Cody's pinned buddies (like Dan) first, followed by recent chats. Tapping a buddy sends immediately.
+ */
+@Composable
+fun ShareImagePickerSheet(
+    filePath: String,
+    fileName: String,
+    targets: List<ShareBuddyTarget>,
+    imageLoader: ImageLoader,
+    onPick: (String) -> Unit,
+    onClose: () -> Unit,
+) {
+    var filter by remember { mutableStateOf("") }
+    val visible = remember(targets, filter) {
+        val q = filter.trim().lowercase()
+        if (q.isEmpty()) targets
+        else targets.filter { it.name.lowercase().contains(q) || it.subtitle.lowercase().contains(q) }
+    }
+
+    DzSheet("Send Photo To…", onClose) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Dz.SurfaceAlt)
+                    .border(1.dp, Dz.Hairline, RoundedCornerShape(10.dp))
+                    .padding(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                AsyncImage(
+                    model = File(filePath),
+                    contentDescription = fileName,
+                    imageLoader = imageLoader,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(56.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Dz.Hairline),
+                )
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    BasicText(
+                        text = fileName,
+                        style = Dz.bodyBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    BasicText(
+                        text = "Tap a buddy to resize & send via iMessage",
+                        style = Dz.tiny,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            DzField(
+                value = filter,
+                onValueChange = { filter = it },
+                placeholder = "Filter buddies…",
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            if (visible.isEmpty()) {
+                BasicText(
+                    text = "No buddies match that search.",
+                    style = Dz.small,
+                    modifier = Modifier.padding(vertical = 12.dp),
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 280.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    itemsIndexed(visible) { _, t ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Dz.Surface)
+                                .clickable { onPick(t.key) }
+                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            BuddyAvatar(name = t.name, online = t.pinned, size = 34.dp, showDot = t.pinned)
+                            Spacer(Modifier.width(10.dp))
+                            Column(Modifier.weight(1f)) {
+                                BasicText(t.name, style = Dz.bodyBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                BasicText(t.subtitle, style = Dz.tiny, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            DzButton("Send", { onPick(t.key) }, primary = t.pinned)
+                        }
+                    }
                 }
             }
         }

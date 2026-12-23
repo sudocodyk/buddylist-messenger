@@ -49,6 +49,8 @@ import com.sudocodyk.buddylist.ui.disney.SECTION_RECENT
 import com.sudocodyk.buddylist.ui.disney.SetupActions
 import com.sudocodyk.buddylist.ui.disney.SetupScreen
 import com.sudocodyk.buddylist.ui.disney.SetupUi
+import com.sudocodyk.buddylist.ui.disney.ShareBuddyTarget
+import com.sudocodyk.buddylist.ui.disney.ShareImagePickerSheet
 import com.sudocodyk.buddylist.ui.disney.SoundRow
 
 /** Disney Edition root: Buddy List, chat window, Setup, and the Add Buddy / Park Status sheets. */
@@ -177,7 +179,7 @@ fun AppRoot(vm: BuddyViewModel) {
                         ChatActions(
                             onBack = vm::goHome,
                             onSend = { t -> vm.channelFor(key)?.let { ch -> vm.sendUnified(key, t, ch) } },
-                            onDraft = { t -> if (t.isEmpty()) vm.drafts.remove(key) else vm.drafts[key] = t },
+                            onDraft = { t -> vm.setDraft(key, t) },
                             onChannel = { ch -> vm.chooseChannel(key, ch) },
                             onTogglePin = { vm.togglePin(key) },
                             onRetry = { m -> vm.retryUnified(key, m) },
@@ -243,6 +245,39 @@ fun AppRoot(vm: BuddyViewModel) {
             }
         }
 
+        vm.pendingSharedImage?.let { shared ->
+            val targets = remember(vm.home, vm.conversations, vm.book) {
+                val pinned = vm.home.myBuddies.map { row ->
+                    ShareBuddyTarget(
+                        key = row.rowKey,
+                        name = row.title,
+                        subtitle = if (row.conversation?.imessageGuid != null) "Pinned · iMessage" else "Pinned",
+                        pinned = true,
+                    )
+                }
+                val pinnedKeys = pinned.map { it.key }.toSet()
+                val recent = vm.conversations
+                    .filter { it.key !in pinnedKeys && it.imessageGuid != null }
+                    .map { conv ->
+                        ShareBuddyTarget(
+                            key = conv.key,
+                            name = conv.title,
+                            subtitle = if (conv.isGroup) "Group · iMessage" else "Recent · iMessage",
+                            pinned = false,
+                        )
+                    }
+                pinned + recent
+            }
+            ShareImagePickerSheet(
+                filePath = shared.filePath,
+                fileName = shared.name,
+                targets = targets,
+                imageLoader = vm.localImageLoader,
+                onPick = vm::sendSharedImageTo,
+                onClose = vm::cancelSharedImage,
+            )
+            BackHandler { vm.cancelSharedImage() }
+        }
         vm.addBuddyQuery?.let { q ->
             val hits = remember(q, vm.conversations, vm.book, vm.contacts, vm.phoneContacts) { vm.searchHits(q) }
             AddBuddySheet(q, hits, vm::updateAddBuddyQuery, vm::messageHit, vm::pinHit, vm::closeAddBuddy)

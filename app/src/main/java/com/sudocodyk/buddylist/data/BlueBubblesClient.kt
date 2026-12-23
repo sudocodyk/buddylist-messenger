@@ -9,6 +9,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONArray
@@ -311,7 +312,7 @@ class BlueBubblesClient(
             .addFormDataPart("tempGuid", tempGuid)
             .addFormDataPart("name", name)
             .addFormDataPart("method", method)
-            .addFormDataPart("attachment", name, file.readBytes().toRequestBody(mime.toMediaType()))
+            .addFormDataPart("attachment", name, file.asRequestBody(mime.toMediaType()))
             .build()
         val req = Request.Builder().url(url("api/v1/message/attachment")).post(body).build()
         val j = exec(req, sendHttp)

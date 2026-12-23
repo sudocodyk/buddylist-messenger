@@ -36,7 +36,14 @@ sealed class BbError(message: String) : Exception(message) {
     class Throttled : BbError("Too many failed sign-on attempts. The server is refusing new attempts for a few minutes.")
     class NotBlueBubbles : BbError("The server answered, but it doesn't look like a BlueBubbles server.")
     class Tls(cause: String) : BbError(cause)
-    class Server(val code: Int, msg: String) : BbError(msg)
+    class Server(
+        val code: Int,
+        msg: String,
+        /** Apple chat.db error code from the attached message (data.error), when the server included it. */
+        val appleError: Int? = null,
+        /** error.message from the server body, when different from [msg]. */
+        val detail: String? = null,
+    ) : BbError(msg)
     /** Plain http:// to a server on the public internet (the password would travel in the clear). */
     class Insecure : BbError(ServerUrlPolicy.HTTPS_REQUIRED)
 }
@@ -136,6 +143,19 @@ class BlueBubblesClient(
         }
 
         fun newTempGuid(): String = "temp-" + UUID.randomUUID().toString()
+
+        /** Builds a [BbError.Server] that keeps the Apple error code from data.error and error.message. */
+        fun serverError(code: Int, json: JSONObject): BbError.Server {
+            val err = json.optJSONObject("error")
+            val top = json.optString("message").takeIf { it.isNotBlank() && it != "null" }
+            val detail = err?.optString("message")?.takeIf { it.isNotBlank() && it != "null" }
+                ?: err?.optString("error")?.takeIf { it.isNotBlank() && it != "null" }
+            val msg = top ?: detail ?: "The server returned an error ($code)."
+            val data = json.optJSONObject("data")
+            val apple = if (data != null && data.has("error") && !data.isNull("error")) data.optInt("error", 0).takeIf { it != 0 } else null
+            return BbError.Server(code, msg, apple, detail?.takeIf { it != msg })
+        }
+
     }
 
     private fun url(path: String, vararg query: Pair<String, String?>): HttpUrl {
@@ -187,12 +207,7 @@ class BlueBubblesClient(
                 throw BbError.Server(r.code, "The server returned an error (${r.code}).")
             }
             if (!r.isSuccessful) {
-                val err = json.optJSONObject("error")
-                val msg = err?.optString("message")?.takeIf { it.isNotBlank() && it != "null" }
-                    ?: err?.optString("error")?.takeIf { it.isNotBlank() && it != "null" }
-                    ?: json.optString("message").takeIf { it.isNotBlank() && it != "null" }
-                    ?: "The server returned an error (${r.code})."
-                throw BbError.Server(r.code, msg)
+                throw serverError(r.code, json)
             }
             json
         }
@@ -210,15 +225,31 @@ class BlueBubblesClient(
     suspend fun serverInfo(): ServerInfo =
         BbJson.serverInfo(exec(get(url("api/v1/server/info"))).optJSONObject("data") ?: JSONObject())
 
-    /** POST /api/v1/chat/query — the server applies offset/limit *before* sorting, so ask for a lot. */
+    /**
+     * POST /api/v1/chat/query. BlueBubbles 1.9.9 applies offset/limit by chat ROWID *before* sorting by
+     * last message, so a single page of 1000 can silently drop an older-but-active chat. Page through all.
+     */
     suspend fun chats(limit: Int = 1000): List<Chat> {
-        val body = JSONObject()
-            .put("with", JSONArray(listOf("lastMessage", "participants")))
-            .put("sort", "lastmessage")
-            .put("offset", 0)
-            .put("limit", limit)
-        val j = exec(post(url("api/v1/chat/query"), body))
-        return with(BbJson) { j.optJSONArray("data").mapObjects(::chat) }
+        val pageLimit = limit.coerceIn(1, 1000)
+        val out = ArrayList<Chat>()
+        val seen = HashSet<String>()
+        var offset = 0
+        while (offset < 50_000) {
+            val body = JSONObject()
+                .put("with", JSONArray(listOf("lastMessage", "participants")))
+                .put("sort", "lastmessage")
+                .put("offset", offset)
+                .put("limit", pageLimit)
+            val j = exec(post(url("api/v1/chat/query"), body))
+            val page = with(BbJson) { j.optJSONArray("data").mapObjects(::chat) }
+            page.forEach { if (seen.add(it.guid)) out += it }
+            val total = j.optJSONObject("metadata")?.optInt("total", -1) ?: -1
+            offset += pageLimit
+            if (page.isEmpty()) break
+            if (total >= 0 && offset >= total) break
+            if (total < 0 && page.size < pageLimit) break
+        }
+        return out
     }
 
     /** GET /api/v1/chat/:guid/message — newest first when sort=DESC. */
@@ -259,10 +290,11 @@ class BlueBubblesClient(
     }
 
     /** POST /api/v1/chat/new — starts a 1:1 conversation with an address, sending the first message. */
-    suspend fun createChat(address: String, text: String, tempGuid: String, method: String): Chat? {
+    suspend fun createChat(address: String, text: String, tempGuid: String, method: String, service: String = "iMessage"): Chat? {
         val body = JSONObject()
             .put("addresses", JSONArray(listOf(address)))
             .put("message", text)
+            .put("service", service)
             .put("tempGuid", tempGuid)
             .put("method", method)
         val j = exec(post(url("api/v1/chat/new"), body), sendHttp)

@@ -67,6 +67,7 @@ import coil.ImageLoader
 import coil.compose.AsyncImage
 import com.sudocodyk.buddylist.data.Attachment
 import com.sudocodyk.buddylist.data.Message
+import com.sudocodyk.buddylist.domain.SendDiagnostics
 import com.sudocodyk.buddylist.domain.Channel
 import com.sudocodyk.buddylist.domain.MediaPolicy
 import com.sudocodyk.buddylist.domain.SmsText
@@ -550,7 +551,7 @@ private fun MessageBubbleRow(
         // Delivery / Read receipt & channel subtitle
         val receiptText = when {
             line.message.localState == Message.LocalState.SENDING -> "Sending…"
-            line.message.localState == Message.LocalState.FAILED -> null
+            SendDiagnostics.isFailed(line.message) -> null
             fromMe && showReceipt && line.message.dateRead != null -> {
                 val via = if (channel == Channel.IMESSAGE) "iMessage" else "SMS"
                 "Read " + Transcript.shortTime(line.message.dateRead) + " · via " + via
@@ -565,9 +566,9 @@ private fun MessageBubbleRow(
             else -> null
         }
 
-        if (line.message.localState == Message.LocalState.FAILED) {
+        if (SendDiagnostics.isFailed(line.message)) {
             BasicText(
-                text = "Not delivered · Tap to retry",
+                text = SendDiagnostics.failureLabel(line.message),
                 style = Dz.tiny.copy(color = Dz.Burgundy, fontWeight = FontWeight.SemiBold),
                 modifier = Modifier.padding(top = 3.dp, end = 4.dp).clickable { onRetry(line.message) },
             )

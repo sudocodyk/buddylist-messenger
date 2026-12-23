@@ -26,6 +26,7 @@ class RealtimeClient(
         fun onUpdatedMessage(json: JSONObject)
         fun onTyping(chatGuid: String, display: Boolean)
         fun onChatsChanged()
+        fun onMessageSendError(json: JSONObject) {}
     }
 
     private var socket: Socket? = null
@@ -70,6 +71,7 @@ class RealtimeClient(
         }
         s.on("new-message") { args -> (args.firstOrNull() as? JSONObject)?.let(listener::onNewMessage) }
         s.on("updated-message") { args -> (args.firstOrNull() as? JSONObject)?.let(listener::onUpdatedMessage) }
+        s.on("message-send-error") { args -> (args.firstOrNull() as? JSONObject)?.let(listener::onMessageSendError) }
         s.on("typing-indicator") { args ->
             val o = args.firstOrNull() as? JSONObject ?: return@on
             val guid = o.optString("guid").takeIf { it.isNotBlank() } ?: return@on

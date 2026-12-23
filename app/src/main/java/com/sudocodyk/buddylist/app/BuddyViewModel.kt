@@ -57,6 +57,7 @@ import com.sudocodyk.buddylist.domain.SmsThread
 import com.sudocodyk.buddylist.domain.MediaPolicy
 import com.sudocodyk.buddylist.domain.MessageDeduplicator
 import com.sudocodyk.buddylist.domain.UnifiedTranscript
+import com.sudocodyk.buddylist.domain.SendDiagnostics
 import com.sudocodyk.buddylist.platform.MediaAttachmentHelper
 import com.sudocodyk.buddylist.platform.sms.SmsEvents
 import com.sudocodyk.buddylist.platform.sms.SmsRepository
@@ -293,6 +294,8 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
         route = Route.CHAT
         val conv = conversation(key)
         conv?.imessageGuid?.let { g -> if (client != null) openWindow(g) }
+        // Also load the person's other BlueBubbles chats (e.g. an SMS;-; chat on the Mac) so history is complete.
+        if (client != null) conv?.bbGuids.orEmpty().filter { it != conv?.imessageGuid }.forEach { g -> if (messages[g] == null) loadHistory(g, older = false) }
         conv?.smsThreadId?.let { t -> loadSms(t); viewModelScope.launch(Dispatchers.IO) { sms.markRead(t) } }
         notifier.clearConversation(key)
         pendingShare?.let { drafts[key] = it; pendingShare = null }
@@ -307,11 +310,18 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
 
     fun messageHit(hit: SearchHit) = openAddress(hit.address, hit.name)
 
+    /** Every BlueBubbles chat that belongs to this conversation (all services), send chat first. */
+    private fun bbGuidsFor(key: String): List<String> {
+        val conv = conversation(key)
+        val primary = conv?.imessageGuid ?: bbPending[key]
+        val all = conv?.bbGuids.orEmpty()
+        return (listOfNotNull(primary) + all).distinct()
+    }
+
     /** The merged iMessage + SMS transcript for a conversation. */
     fun unifiedMessages(key: String): List<Message> {
         val conv = conversation(key)
-        val bbKey = conv?.imessageGuid ?: bbPending[key]
-        val bb = bbKey?.let { messages[it] }.orEmpty()
+        val bb = bbGuidsFor(key).flatMap { messages[it].orEmpty() }.sortedBy { if (it.dateCreated > 0) it.dateCreated else Long.MAX_VALUE }
         val smsList = conv?.smsThreadId?.let { smsMessages[it] }.orEmpty()
         return UnifiedTranscript.merge(bb, smsList, smsPending[key].orEmpty(), key)
     }
@@ -326,10 +336,18 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
                 if (client == null) { dialog = AimDialog("iMessage", "iMessage is off. Sign on in Setup, or switch this message to SMS.", AimDialog.Kind.INFO); return }
                 val conv = conversation(key)
                 val guid = conv?.imessageGuid ?: run {
-                    val address = addressFor(key) ?: return
+                    val address = addressFor(key)
+                    if (address == null) {
+                        dialog = AimDialog("Message Not Sent", "Buddy List couldn't find an address for this conversation, so your message was not sent.")
+                        return
+                    }
                     super_openAddress(address)
                     activeWindow?.also { bbPending[key] = it }
-                } ?: return
+                }
+                if (guid == null) {
+                    dialog = AimDialog("Message Not Sent", "Buddy List couldn't find the iMessage chat for this conversation, so your message was not sent.")
+                    return
+                }
                 send(guid, text)
             }
             Channel.SMS -> sendSms(key, text)
@@ -368,13 +386,47 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
     }
 
     fun retryUnified(key: String, failed: Message) {
+        val detail = SendDiagnostics.failureDetail(failed)
+        if (detail != null) {
+            dialog = AimDialog(
+                "Message Not Delivered",
+                detail,
+                AimDialog.Kind.ERROR,
+                listOf(
+                    "Retry" to { dialog = null; performRetryUnified(key, failed) },
+                    "Cancel" to { dialog = null },
+                ),
+            )
+            return
+        }
+        performRetryUnified(key, failed)
+    }
+
+    private fun performRetryUnified(key: String, failed: Message) {
         if (failed.guid.startsWith(UnifiedTranscript.SMS_PREFIX)) {
+            val body = failed.text?.takeIf { it.isNotBlank() }
+            if (body == null) {
+                dialog = AimDialog("Message Not Sent", "This message has no text to retry.")
+                return
+            }
             val id = failed.guid.removePrefix(UnifiedTranscript.SMS_PREFIX).toLongOrNull()
             smsPending[key] = smsPending[key].orEmpty().filterNot { it.id == id }
-            sendSms(key, failed.text ?: return)
+            sendSms(key, body)
         } else {
-            val guid = failed.chatGuid ?: conversation(key)?.imessageGuid ?: return
-            retry(guid, failed)
+            val targetGuid = conversation(key)?.imessageGuid ?: failed.chatGuid
+            if (targetGuid == null) {
+                dialog = AimDialog("Message Not Sent", "Buddy List couldn't find the chat to retry this message in.")
+                return
+            }
+            val body = failed.text?.takeIf { it.isNotBlank() }
+            if (body == null) {
+                dialog = AimDialog("Picture Not Sent", "Pictures can't be retried automatically. Tap + to pick and send it again.")
+                return
+            }
+            failed.chatGuid?.takeIf { it != targetGuid }?.let { oldGuid ->
+                messages[oldGuid] = messages[oldGuid].orEmpty().filterNot { it.guid == failed.guid }
+            }
+            retry(targetGuid, failed)
         }
     }
 
@@ -448,18 +500,18 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
     /** Older history for a conversation on both channels. */
     fun loadOlderUnified(key: String) {
         val conv = conversation(key)
-        conv?.imessageGuid?.let { g -> if (hasMoreHistory[g] == true) loadHistory(g, older = true) }
+        bbGuidsFor(key).forEach { g -> if (hasMoreHistory[g] == true) loadHistory(g, older = true) }
         conv?.smsThreadId?.let { loadOlderSms(it) }
     }
 
     fun hasOlder(key: String): Boolean {
         val conv = conversation(key) ?: return false
-        return (conv.imessageGuid?.let { hasMoreHistory[it] } == true) || (conv.smsThreadId?.let { smsHasMore[it] } == true)
+        return bbGuidsFor(key).any { hasMoreHistory[it] == true } || (conv.smsThreadId?.let { smsHasMore[it] } == true)
     }
 
     fun loadingOlder(key: String): Boolean {
         val conv = conversation(key) ?: return false
-        return (conv.imessageGuid?.let { loadingHistory[it] } == true) || (conv.smsThreadId?.let { smsLoadingOlder[it] } == true)
+        return bbGuidsFor(key).any { loadingHistory[it] == true } || (conv.smsThreadId?.let { smsLoadingOlder[it] } == true)
     }
 
     private val _unmeteredNetwork = MutableStateFlow(false)
@@ -824,11 +876,57 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
         viewModelScope.launch { ingest(m, live = true) }
     }
 
+    /** Socket.IO "message-send-error": Messages on the Mac failed to deliver one of our messages. */
+    override fun onMessageSendError(json: JSONObject) {
+        val m = BbJson.message(json) ?: return
+        viewModelScope.launch {
+            val temp = m.tempGuid ?: json.optString("tempGuid").takeIf { it.isNotBlank() && it != "null" }
+            var hit: String? = null
+            for (cg in messages.keys.toList()) {
+                val list = messages[cg] ?: continue
+                if (list.any { it.guid == m.guid || (temp != null && (it.guid == temp || it.tempGuid == temp)) }) { hit = cg; break }
+            }
+            val cg = hit ?: m.chatGuid ?: return@launch
+            val why = "Messages on the Mac could not deliver this message.\n\n" + SendDiagnostics.appleErrorText(m.error) +
+                "\n\n" + SendDiagnostics.describeTarget(cg, null)
+            val list = messages[cg].orEmpty()
+            val known = list.any { it.guid == m.guid || (temp != null && (it.guid == temp || it.tempGuid == temp)) }
+            messages[cg] = if (known) list.map {
+                if (it.guid == m.guid || (temp != null && (it.guid == temp || it.tempGuid == temp)))
+                    it.copy(localState = Message.LocalState.FAILED, error = if (m.error != 0) m.error else it.error, localError = why)
+                else it
+            } else list + m.copy(chatGuid = cg, isFromMe = true, localState = Message.LocalState.FAILED, localError = why)
+            chats[cg]?.let { ch -> if (ch.lastMessage?.guid == m.guid) chats[cg] = ch.copy(lastMessage = m.copy(chatGuid = cg)) }
+            if (m.isFromMe || !known) dialog = AimDialog("Message Not Sent", "Your message to ${titleForChat(cg)} was not delivered.\n\n$why")
+        }
+    }
+
     override fun onUpdatedMessage(json: JSONObject) {
         val m = BbJson.message(json) ?: return
         viewModelScope.launch {
-            val cg = m.chatGuid ?: messages.entries.firstOrNull { e -> e.value.any { it.guid == m.guid } }?.key ?: return@launch
-            messages[cg]?.let { list -> if (list.any { it.guid == m.guid }) messages[cg] = merge(list, m.copy(chatGuid = cg)) }
+            val temp = m.tempGuid
+            val cg = m.chatGuid ?: messages.entries.firstOrNull { e ->
+                e.value.any { it.guid == m.guid || (temp != null && (it.guid == temp || it.tempGuid == temp)) }
+            }?.key ?: return@launch
+            messages[cg]?.let { list ->
+                val prev = list.firstOrNull { it.guid == m.guid || (temp != null && (it.guid == temp || it.tempGuid == temp)) }
+                if (prev != null) {
+                    val merged = merge(list, m.copy(chatGuid = cg))
+                    if (SendDiagnostics.failedOnServer(m)) {
+                        val why = SendDiagnostics.appleErrorText(m.error) + "\n\n" + SendDiagnostics.describeTarget(cg, null)
+                        messages[cg] = merged.map {
+                            if (it.guid == m.guid || (temp != null && (it.guid == temp || it.tempGuid == temp)))
+                                it.copy(localState = Message.LocalState.FAILED, error = m.error, localError = it.localError ?: why)
+                            else it
+                        }
+                        if (!SendDiagnostics.isFailed(prev)) {
+                            dialog = AimDialog("Message Not Sent", "Your message to ${titleForChat(cg)} was not delivered.\n\n$why")
+                        }
+                    } else {
+                        messages[cg] = merged
+                    }
+                }
+            }
             chats[cg]?.let { ch -> if (ch.lastMessage?.guid == m.guid) chats[cg] = ch.copy(lastMessage = m.copy(chatGuid = cg)) }
         }
     }
@@ -903,7 +1001,9 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
     /** BlueBubbles: open (or start) the iMessage chat for an address. */
     fun openBbAddress(address: String) {
         val norm = BuddyLogic.normalizeAddress(address)
-        val existing = chats.values.firstOrNull { !it.isGroup && it.participants.any { p -> BuddyLogic.normalizeAddress(p.address) == norm } }
+        // Prefer the iMessage (or "any;-;") chat over an SMS chat on the Mac for the same person.
+        val matches = chats.values.filter { !it.isGroup && (it.participants.any { p -> BuddyLogic.normalizeAddress(p.address) == norm } || BuddyLogic.normalizeAddress(it.chatIdentifier ?: it.guid.substringAfterLast(';')) == norm) }
+        val existing = SendDiagnostics.preferredChat(matches)
         if (existing != null) { openWindow(existing.guid); return }
         val key = NEW_CHAT_PREFIX + address.trim()
         newChatTargets[key] = address.trim()
@@ -965,8 +1065,49 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
         }
     }
 
+    private fun titleForChat(chatGuid: String): String {
+        activeKey?.let { k -> if (chatGuid in bbGuidsFor(k) || chatGuid == bbPending[k]) return titleFor(k) }
+        buddyFor(chatGuid)?.screenName?.let { return it }
+        val chat = chats[chatGuid]
+        val addr = chat?.participants?.firstOrNull()?.address ?: chatGuid.substringAfterLast(';')
+        return if (chatGuid.startsWith(NEW_CHAT_PREFIX)) BuddyLogic.prettyAddress(chatGuid.removePrefix(NEW_CHAT_PREFIX)) else contactName(addr) ?: BuddyLogic.prettyAddress(addr)
+    }
+
+    /** The server answered OK but Messages recorded an Apple error on the message: it was not delivered. */
+    private fun markServerRejected(chatGuid: String, temp: String, sent: Message?, method: String) {
+        val code = sent?.error ?: 0
+        val why = "BlueBubbles accepted the request, but Messages on the Mac marked it as not delivered.\n\n" +
+            SendDiagnostics.appleErrorText(code) + "\n\n" + SendDiagnostics.describeTarget(chatGuid, method)
+        val list = messages[chatGuid].orEmpty()
+        val merged = if (sent != null) merge(list, sent.copy(tempGuid = temp)) else list
+        messages[chatGuid] = merged.map {
+            if (it.guid == temp || it.tempGuid == temp || (sent != null && it.guid == sent.guid))
+                it.copy(localState = Message.LocalState.FAILED, error = if (it.error != 0) it.error else code, localError = why)
+            else it
+        }
+        dialog = AimDialog("Message Not Sent", "Your message to ${titleForChat(chatGuid)} could not be sent.\n\n$why")
+    }
+
+    /** Explains a failed BlueBubbles send, including the Apple error code and the chat it was sent to. */
+    private fun sendFailureText(e: Exception, chatGuid: String, method: String): String {
+        val lines = ArrayList<String>()
+        if (e is BbError.Server) {
+            lines += "[${e.code}] ${e.message ?: "The server returned an error."}"
+            e.detail?.let { lines += it }
+            e.appleError?.let { lines += SendDiagnostics.appleErrorText(it) }
+        } else {
+            lines += e.message ?: e.javaClass.simpleName
+        }
+        lines += SendDiagnostics.describeTarget(chatGuid, method)
+        return lines.joinToString("\n\n")
+    }
+
     fun send(chatGuid: String, raw: String) {
-        val c = client ?: return
+        val c = client
+        if (c == null) {
+            dialog = AimDialog("Message Not Sent", "iMessage is off. Sign on to BlueBubbles in Setup, then try again.")
+            return
+        }
         val text = raw.trimEnd()
         if (text.isBlank()) return
         val temp = BlueBubblesClient.newTempGuid()
@@ -979,9 +1120,15 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
                 if (chatGuid.startsWith(NEW_CHAT_PREFIX)) {
                     val address = newChatTargets[chatGuid] ?: chatGuid.removePrefix(NEW_CHAT_PREFIX)
                     val chat = c.createChat(address, text, temp, sendMethod()) ?: throw BbError.Server(500, "The server couldn't start the conversation.")
+                    val first = chat.lastMessage
                     adoptNewChat(chatGuid, chat)
+                    if (first != null && first.error != 0) markServerRejected(chat.guid, temp, first, sendMethod())
                 } else {
                     val sent = c.sendText(chatGuid, text, temp, sendMethod())
+                    if (sent != null && sent.error != 0) {
+                        markServerRejected(chatGuid, temp, sent, sendMethod())
+                        return@launch
+                    }
                     val list = messages[chatGuid].orEmpty()
                     messages[chatGuid] = if (sent != null) merge(list, sent.copy(tempGuid = temp)) else list.map {
                         if (it.guid == temp) it.copy(localState = Message.LocalState.CONFIRMED) else it
@@ -991,9 +1138,10 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                messages[chatGuid] = messages[chatGuid].orEmpty().map { if (it.guid == temp) it.copy(localState = Message.LocalState.FAILED) else it }
-                val who = buddyFor(chatGuid)?.screenName ?: "your buddy"
-                dialog = AimDialog("Message Not Sent", "Your message to $who could not be sent.\n\n${e.message ?: ""}".trim())
+                val why = sendFailureText(e, chatGuid, sendMethod())
+                messages[chatGuid] = messages[chatGuid].orEmpty().map { if (it.guid == temp) it.copy(localState = Message.LocalState.FAILED, localError = why) else it }
+                val who = titleForChat(chatGuid)
+                dialog = AimDialog("Message Not Sent", "Your message to $who could not be sent.\n\n$why".trim())
             }
         }
     }
@@ -1003,6 +1151,7 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
         val moved = messages.remove(tempKey).orEmpty().map { it.copy(chatGuid = chat.guid, localState = Message.LocalState.CONFIRMED) }
         messages[chat.guid] = moved
         newChatTargets.remove(tempKey)
+        bbPending.entries.removeAll { it.value == tempKey }
         val i = openWindows.indexOf(tempKey)
         if (i >= 0) openWindows[i] = chat.guid
         if (activeWindow == tempKey) activeWindow = chat.guid
@@ -1010,12 +1159,21 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
     }
 
     fun retry(chatGuid: String, failed: Message) {
+        val body = failed.text?.takeIf { it.isNotBlank() }
+        if (body == null) {
+            dialog = AimDialog("Message Not Sent", "This message has no text to retry.")
+            return
+        }
         messages[chatGuid] = messages[chatGuid].orEmpty().filterNot { it.guid == failed.guid }
-        send(chatGuid, failed.text ?: return)
+        send(chatGuid, body)
     }
 
     fun sendImage(chatGuid: String, uri: Uri) {
-        val c = client ?: return
+        val c = client
+        if (c == null) {
+            dialog = AimDialog("Picture Not Sent", "iMessage is off. Sign on to BlueBubbles in Setup, then try again.")
+            return
+        }
         if (chatGuid.startsWith(NEW_CHAT_PREFIX)) {
             dialog = AimDialog("Send Picture", "Send a text first to start this conversation, then you can send pictures.", AimDialog.Kind.INFO)
             return
@@ -1042,6 +1200,10 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
                 messages[chatGuid] = messages[chatGuid].orEmpty() + pending
                 play(Sounds.Fx.IM_SEND)
                 val sent = c.sendAttachment(chatGuid, file, name, mime, temp, sendMethod())
+                if (sent != null && sent.error != 0) {
+                    markServerRejected(chatGuid, temp, sent, sendMethod())
+                    return@launch
+                }
                 val list = messages[chatGuid].orEmpty()
                 messages[chatGuid] = if (sent != null) merge(list, sent.copy(tempGuid = temp)) else list.map {
                     if (it.guid == temp) it.copy(localState = Message.LocalState.CONFIRMED) else it
@@ -1049,8 +1211,9 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                messages[chatGuid] = messages[chatGuid].orEmpty().map { if (it.guid == temp) it.copy(localState = Message.LocalState.FAILED) else it }
-                dialog = AimDialog("Picture Not Sent", "The picture could not be sent.\n\n${e.message ?: ""}".trim())
+                val why = sendFailureText(e, chatGuid, sendMethod())
+                messages[chatGuid] = messages[chatGuid].orEmpty().map { if (it.guid == temp) it.copy(localState = Message.LocalState.FAILED, localError = why) else it }
+                dialog = AimDialog("Picture Not Sent", "The picture could not be sent.\n\n$why".trim())
             }
         }
     }

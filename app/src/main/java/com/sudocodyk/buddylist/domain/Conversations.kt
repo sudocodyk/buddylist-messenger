@@ -57,6 +57,8 @@ data class Conversation(
     val preview: String,
     val unread: Int,
     val isGroup: Boolean,
+    /** Every 1:1 BlueBubbles chat for this person (iMessage/any, SMS, RCS...), so history can be merged. */
+    val bbGuids: List<String> = emptyList(),
 ) {
     val channels: Set<Channel>
         get() = buildSet {
@@ -81,6 +83,7 @@ object ConversationMerge {
         bbPreview: (Chat) -> String = { it.lastMessage?.cleanText.orEmpty() },
     ): List<Conversation> {
         val byKey = LinkedHashMap<String, Conversation>()
+        val bestChatActivity = HashMap<String, Long>()
         for (c in chats) {
             if (c.isArchived) continue
             if (c.isGroup) {
@@ -91,21 +94,45 @@ object ConversationMerge {
                     names.size <= 3 -> names.joinToString(", ")
                     else -> names.take(2).joinToString(", ") + " & ${names.size - 2} more"
                 }
-                byKey[k] = Conversation(k, title, null, c.guid, null, c.lastActivity, bbPreview(c), bbUnread[c.guid] ?: 0, true)
+                byKey[k] = Conversation(k, title, null, c.guid, null, c.lastActivity, bbPreview(c), bbUnread[c.guid] ?: 0, true, listOf(c.guid))
                 continue
             }
             val addr = c.participants.firstOrNull()?.address ?: c.chatIdentifier ?: c.guid.substringAfterLast(';')
             val k = AddressKey.of(addr)
             if (k.isEmpty()) continue
             val prev = byKey[k]
-            if (prev == null || c.lastActivity > prev.lastActivity) {
+            val guids = ((prev?.bbGuids ?: emptyList()) + c.guid).distinct()
+            // The chat we send through: an iMessage (or "any;-;") chat always beats an SMS/RCS chat on the
+            // Mac, even if the SMS one has the newer last message. Within the same service, newest wins
+            // (tracked separately from overall lastActivity so an SMS timestamp can't mask a newer iMessage chat).
+            val prevGuid = prev?.imessageGuid
+            val rank = SendDiagnostics.serviceRank(c.guid)
+            val prevRank = prevGuid?.let { SendDiagnostics.serviceRank(it) } ?: Int.MIN_VALUE
+            val prevBestAct = bestChatActivity[k] ?: Long.MIN_VALUE
+            val takeNew = prev == null || prevGuid == null || rank > prevRank || (rank == prevRank && c.lastActivity > prevBestAct)
+            val newerOverall = prev == null || c.lastActivity > prev.lastActivity
+            if (takeNew) {
+                bestChatActivity[k] = c.lastActivity
+                val chosenAddr = if (prev != null && AddressKey.isPhone(prev.address) && !AddressKey.isPhone(addr)) prev.address else addr
                 byKey[k] = Conversation(
-                    key = k, title = contactName(addr) ?: BuddyLogic.prettyAddress(addr), address = addr,
-                    imessageGuid = c.guid, smsThreadId = null, lastActivity = c.lastActivity, preview = bbPreview(c),
-                    unread = (bbUnread[c.guid] ?: 0) + (prev?.unread ?: 0), isGroup = false,
+                    key = k,
+                    title = contactName(chosenAddr ?: addr) ?: BuddyLogic.prettyAddress(chosenAddr ?: addr),
+                    address = chosenAddr,
+                    imessageGuid = c.guid,
+                    smsThreadId = prev?.smsThreadId,
+                    lastActivity = maxOf(c.lastActivity, prev?.lastActivity ?: 0L),
+                    preview = if (newerOverall) bbPreview(c) else prev?.preview.orEmpty(),
+                    unread = (bbUnread[c.guid] ?: 0) + (prev?.unread ?: 0),
+                    isGroup = false,
+                    bbGuids = guids,
                 )
             } else {
-                byKey[k] = prev.copy(unread = prev.unread + (bbUnread[c.guid] ?: 0))
+                byKey[k] = prev!!.copy(
+                    unread = prev.unread + (bbUnread[c.guid] ?: 0),
+                    lastActivity = maxOf(prev.lastActivity, c.lastActivity),
+                    preview = if (newerOverall) bbPreview(c) else prev.preview,
+                    bbGuids = guids,
+                )
             }
         }
         for (t in sms) {

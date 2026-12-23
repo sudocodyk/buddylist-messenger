@@ -82,10 +82,12 @@ object UnifiedTranscript {
         },
     )
 
-    fun channelOf(m: Message): Channel = if (m.guid.startsWith(SMS_PREFIX) || m.guid.startsWith(MMS_PREFIX)) Channel.SMS else Channel.IMESSAGE
+    fun channelOf(m: Message): Channel =
+        if (m.guid.startsWith(SMS_PREFIX) || m.guid.startsWith(MMS_PREFIX) || SendDiagnostics.isSmsService(m.chatGuid)) Channel.SMS
+        else Channel.IMESSAGE
 
-    /** True for an Android SMS/MMS row (as opposed to an iMessage from BlueBubbles). */
-    fun isAndroid(m: Message): Boolean = channelOf(m) == Channel.SMS
+    /** True for an Android SMS/MMS row (as opposed to a BlueBubbles message from the Mac). */
+    fun isAndroid(m: Message): Boolean = m.guid.startsWith(SMS_PREFIX) || m.guid.startsWith(MMS_PREFIX)
 
     /** Optimistic SMS rows are dropped once the real provider row with the same text shows up. */
     fun stillPending(pending: List<SmsMessage>, stored: List<SmsMessage>): List<SmsMessage> = pending.filter { p ->

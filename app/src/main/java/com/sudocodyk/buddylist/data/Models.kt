@@ -44,6 +44,8 @@ data class Message(
     val tempGuid: String? = null,
     /** Local-only: a message we are sending that the server hasn't confirmed yet. */
     val localState: LocalState = LocalState.CONFIRMED,
+    /** Local-only: why this outgoing message failed (shown when Cody taps "Not delivered"). */
+    val localError: String? = null,
 ) {
     enum class LocalState { CONFIRMED, SENDING, FAILED }
 

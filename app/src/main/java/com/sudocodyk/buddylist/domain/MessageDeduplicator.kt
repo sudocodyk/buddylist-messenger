@@ -176,12 +176,20 @@ object MessageDeduplicator {
             else -> b
         }
         val secondary = if (primary === a) b else a
+        val effectiveError = if (primary.error != 0) primary.error else secondary.error
+        val effectiveState = when {
+            primary.isFromMe && effectiveError != 0 -> Message.LocalState.FAILED
+            !isOptimistic(primary) -> Message.LocalState.CONFIRMED
+            else -> primary.localState
+        }
         return primary.copy(
             tempGuid = primary.tempGuid ?: secondary.tempGuid,
             dateDelivered = primary.dateDelivered ?: secondary.dateDelivered,
             dateRead = primary.dateRead ?: secondary.dateRead,
             attachments = primary.attachments.ifEmpty { secondary.attachments },
-            localState = if (!isOptimistic(primary)) Message.LocalState.CONFIRMED else primary.localState,
+            error = effectiveError,
+            localState = effectiveState,
+            localError = primary.localError ?: secondary.localError,
         )
     }
 }

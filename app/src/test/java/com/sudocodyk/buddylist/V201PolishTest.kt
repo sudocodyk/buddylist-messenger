@@ -145,7 +145,7 @@ class V201PolishTest {
     @Test
     fun versionIsBumpedTo201() {
         val gradle = listOf(File("build.gradle.kts"), File("app/build.gradle.kts")).first { it.isFile && it.readText().contains("versionCode") }.readText()
-        assertTrue(gradle.contains("versionCode = 5"))
-        assertTrue(gradle.contains("versionName = \"2.0.2\""))
+        assertTrue(gradle.contains("versionCode = 6"))
+        assertTrue(gradle.contains("versionName = \"2.0.3\""))
     }
 }

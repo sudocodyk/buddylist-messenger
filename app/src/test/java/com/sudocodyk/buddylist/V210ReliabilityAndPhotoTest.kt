@@ -253,7 +253,7 @@ class V210ReliabilityAndPhotoTest {
     @Test
     fun gradleVersionBumpedTo210Code7() {
         val gradle = repoFile("build.gradle.kts").readText()
-        assertTrue(gradle.contains("versionCode = 7"))
-        assertTrue(gradle.contains("versionName = \"2.1.0\""))
+        assertTrue(gradle.contains("versionCode = 8"))
+        assertTrue(gradle.contains("versionName = \"2.1.1\""))
     }
 }

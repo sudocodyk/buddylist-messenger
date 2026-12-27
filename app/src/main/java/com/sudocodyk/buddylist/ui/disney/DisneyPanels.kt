@@ -11,12 +11,14 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -61,15 +63,17 @@ import com.sudocodyk.buddylist.domain.SmsRole
 import com.sudocodyk.buddylist.domain.SmsRoleState
 
 @Composable
-private fun DzSheet(
+internal fun DzSheet(
     title: String,
     onClose: () -> Unit,
+    fitScreen: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Dz.Scrim)
+            .then(if (fitScreen) Modifier.systemBarsPadding() else Modifier)
             .clickable(onClick = onClose)
             .onPreviewKeyEvent { e ->
                 if (e.type == KeyEventType.KeyDown && e.key == Key.Escape) { onClose(); true } else false
@@ -79,6 +83,7 @@ private fun DzSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth(0.92f)
+                .then(if (fitScreen) Modifier.fillMaxHeight(0.88f) else Modifier)
                 .clip(RoundedCornerShape(14.dp))
                 .background(Dz.Surface)
                 .border(1.dp, Dz.Hairline, RoundedCornerShape(14.dp))

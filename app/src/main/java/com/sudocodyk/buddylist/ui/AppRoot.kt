@@ -1,10 +1,13 @@
 package com.sudocodyk.buddylist.ui
 
 import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -15,23 +18,31 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.sudocodyk.buddylist.app.AimDialog
 import com.sudocodyk.buddylist.app.BuddyViewModel
 import com.sudocodyk.buddylist.app.ConnState
 import com.sudocodyk.buddylist.app.Route
 import com.sudocodyk.buddylist.domain.BuddyLogic
 import com.sudocodyk.buddylist.domain.ParkStatus
+import com.sudocodyk.buddylist.domain.PhotoPickerLogic
 import com.sudocodyk.buddylist.domain.SmsRole
 import com.sudocodyk.buddylist.domain.Transcript
 import com.sudocodyk.buddylist.domain.UnifiedTranscript
+import com.sudocodyk.buddylist.platform.GalleryPhotoLoader
 import com.sudocodyk.buddylist.platform.Sounds
 import com.sudocodyk.buddylist.ui.disney.AddBuddySheet
 import com.sudocodyk.buddylist.ui.disney.BuddyListHome
@@ -44,6 +55,7 @@ import com.sudocodyk.buddylist.ui.disney.HomeActions
 import com.sudocodyk.buddylist.ui.disney.HomeUi
 import com.sudocodyk.buddylist.ui.disney.ImessageStatus
 import com.sudocodyk.buddylist.ui.disney.ParkStatusSheet
+import com.sudocodyk.buddylist.ui.disney.PhotoPickerSheet
 import com.sudocodyk.buddylist.ui.disney.SECTION_MINE
 import com.sudocodyk.buddylist.ui.disney.SECTION_RECENT
 import com.sudocodyk.buddylist.ui.disney.SetupActions
@@ -66,13 +78,60 @@ fun AppRoot(vm: BuddyViewModel) {
         if (!vm.smsPermissions || !vm.contactsPermission) vm.wantPermissions = true
     }
     val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { notifPermitted = vm.notifier.permitted() }
-    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { u ->
-        val guid = vm.conversation(vm.activeKey)?.imessageGuid
-        if (u != null && guid != null) vm.sendImage(guid, u)
+    val context = LocalContext.current
+    var photoSheetGuid by rememberSaveable { mutableStateOf<String?>(null) }
+    var photoAccess by remember { mutableStateOf(GalleryPhotoLoader.hasAccess(context)) }
+    var photoPartial by remember { mutableStateOf(GalleryPhotoLoader.isPartialAccess(context)) }
+    var photoDeniedThisSession by rememberSaveable { mutableStateOf(false) }
+    var photoBlocked by remember { mutableStateOf(false) }
+    var photoReload by remember { mutableIntStateOf(0) }
+    var stagedBrowseUri by rememberSaveable { mutableStateOf<String?>(null) }
+    val photoPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        photoAccess = GalleryPhotoLoader.hasAccess(context)
+        photoPartial = GalleryPhotoLoader.isPartialAccess(context)
+        photoReload++
+        if (photoAccess) {
+            photoDeniedThisSession = false
+            photoBlocked = false
+        } else {
+            photoDeniedThisSession = true
+            val activity = context as? Activity
+            val rationale = PhotoPickerLogic.permissionsToRequest(Build.VERSION.SDK_INT).any { permission ->
+                activity?.shouldShowRequestPermissionRationale(permission) == true
+            }
+            photoBlocked = PhotoPickerLogic.isPermanentlyDenied(
+                deniedThisSession = true,
+                granted = false,
+                shouldShowRationale = rationale,
+            )
+        }
+    }
+    // Storage Access Framework only — never Android's "Photos & videos" Photo Picker.
+    // Stage the picked file in the sheet; Send Photo is the only path that sends it.
+    val browseFiles = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { u ->
+        if (u != null && photoSheetGuid != null) {
+            stagedBrowseUri = u.toString()
+        }
     }
     val soundPicker = rememberLauncherForActivityResult(AudioFilePicker()) { u ->
         val fx = Sounds.Fx.entries.firstOrNull { it.name == soundTarget }
         if (u != null && fx != null) vm.chooseSound(fx, u)
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                photoAccess = GalleryPhotoLoader.hasAccess(context)
+                photoPartial = GalleryPhotoLoader.isPartialAccess(context)
+                if (photoAccess) {
+                    photoDeniedThisSession = false
+                    photoBlocked = false
+                }
+                photoReload++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(vm.wantSmsRole) {
@@ -185,7 +244,7 @@ fun AppRoot(vm: BuddyViewModel) {
                             onRetry = { m -> vm.retryUnified(key, m) },
                             onLoadOlder = { vm.loadOlderUnified(key) },
                             onAttachment = vm::openAttachment,
-                            onPickImage = if (guid != null) ({ imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }) else null,
+                            onPickImage = if (guid != null) ({ photoAccess = GalleryPhotoLoader.hasAccess(context); photoPartial = GalleryPhotoLoader.isPartialAccess(context); stagedBrowseUri = null; photoReload++; photoSheetGuid = guid }) else null,
                             onEnsureVideoPoster = vm::ensureVideoPoster,
                         ),
                         imageLoader = vm.imageLoader ?: vm.localImageLoader,
@@ -245,6 +304,43 @@ fun AppRoot(vm: BuddyViewModel) {
             }
         }
 
+        photoSheetGuid?.let { targetGuid ->
+            PhotoPickerSheet(
+                imageLoader = vm.localImageLoader,
+                permissionGranted = photoAccess,
+                partialAccess = photoPartial,
+                permissionBlocked = photoBlocked && !photoAccess,
+                reloadToken = photoReload,
+                stagedBrowseUri = stagedBrowseUri?.let { Uri.parse(it) },
+                onAllowPhotos = {
+                    photoPermissionLauncher.launch(PhotoPickerLogic.permissionsToRequest(Build.VERSION.SDK_INT))
+                },
+                onSelectMore = {
+                    photoPermissionLauncher.launch(PhotoPickerLogic.permissionsToRequest(Build.VERSION.SDK_INT))
+                },
+                onOpenSettings = {
+                    val intent = Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", context.packageName, null),
+                    )
+                    runCatching { context.startActivity(intent) }
+                },
+                onBrowseFiles = { browseFiles.launch("image/*") },
+                onSend = { uri ->
+                    photoSheetGuid = null
+                    stagedBrowseUri = null
+                    vm.sendImage(targetGuid, uri)
+                },
+                onClose = {
+                    photoSheetGuid = null
+                    stagedBrowseUri = null
+                },
+            )
+            BackHandler {
+                photoSheetGuid = null
+                stagedBrowseUri = null
+            }
+        }
         vm.pendingSharedImage?.let { shared ->
             val targets = remember(vm.home, vm.conversations, vm.book) {
                 val pinned = vm.home.myBuddies.map { row ->

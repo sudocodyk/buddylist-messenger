@@ -1,5 +1,6 @@
 package com.sudocodyk.buddylist.data
 
+import com.sudocodyk.buddylist.domain.MessageDeduplicator
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -18,6 +19,7 @@ data class OutboxItem(
     val attachmentMime: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val attempts: Int = 0,
+    val lastAttemptAt: Long = 0L,
     val lastError: String? = null,
     val autoRetryable: Boolean = true,
 ) {
@@ -28,16 +30,87 @@ data class OutboxItem(
 }
 
 object OutboxPolicy {
-    const val MAX_AUTO_ATTEMPTS = 5
+    const val MAX_AUTO_ATTEMPTS = 8
+    /** How far before [OutboxItem.createdAt] a confirmed copy may be timestamped and still be its echo. */
+    const val ECHO_LOOKBACK_MS = 5_000L
+    private val BACKOFF_MS = longArrayOf(0L, 5_000L, 15_000L, 30_000L, 60_000L, 120_000L, 180_000L, 300_000L)
 
     /**
-     * True when a send failure is likely transient (park dead zone, socket timeout, proxy 502/503/504)
-     * and safe to auto-retry when signal returns. Apple Messages rejections (error != 0) or bad
-     * passwords are NOT auto-retried, though they stay available for manual tap-to-retry.
+     * Exponential backoff delay before the next automatic retry attempt.
+     * Prevents brief ride-queue signal flickers from burning through the retry budget in seconds.
+     */
+    fun backoffDelayMs(attempts: Int): Long {
+        if (attempts <= 0) return 0L
+        return BACKOFF_MS[attempts.coerceAtMost(BACKOFF_MS.lastIndex)]
+    }
+
+    /** True when [item] is eligible for auto-retry and its backoff cooldown has elapsed. */
+    fun isReadyForRetry(
+        item: OutboxItem,
+        nowMs: Long = System.currentTimeMillis(),
+        maxAttempts: Int = MAX_AUTO_ATTEMPTS,
+    ): Boolean {
+        if (!item.canAutoRetry(maxAttempts)) return false
+        if (item.attempts <= 0 || item.lastAttemptAt <= 0L) return true
+        val elapsed = nowMs - item.lastAttemptAt
+        return elapsed < 0L || elapsed >= backoffDelayMs(item.attempts)
+    }
+
+    /** Milliseconds until the earliest cooling-down item becomes ready, or null if none are waiting. */
+    fun nextRetryDelayMs(
+        items: List<OutboxItem>,
+        nowMs: Long = System.currentTimeMillis(),
+        maxAttempts: Int = MAX_AUTO_ATTEMPTS,
+    ): Long? {
+        var soonest: Long? = null
+        for (item in items) {
+            if (!item.canAutoRetry(maxAttempts)) continue
+            if (item.attempts <= 0 || item.lastAttemptAt <= 0L) return 0L
+            val remaining = backoffDelayMs(item.attempts) - (nowMs - item.lastAttemptAt)
+            val wait = remaining.coerceAtLeast(0L)
+            if (soonest == null || wait < soonest) soonest = wait
+        }
+        return soonest
+    }
+
+    /**
+     * True when [recentMessages] already contains a server-confirmed outgoing copy of [item]
+     * (e.g. the Mac actually delivered the message right before a park Wi-Fi drop killed the HTTP response).
+     * Prevents double-sending the same message to Dan on retry.
+     */
+    fun alreadyDeliveredInChat(item: OutboxItem, recentMessages: Collection<Message>): Boolean {
+        val normItemText = MessageDeduplicator.normalizeText(item.text)
+        for (m in recentMessages) {
+            if (!m.isFromMe || m.error != 0 || m.localState != Message.LocalState.CONFIRMED) continue
+            if (m.tempGuid == item.tempGuid || m.guid == item.tempGuid) return true
+            if (item.attempts > 0 && !item.isAttachment && normItemText.isNotEmpty() && !MessageDeduplicator.isOptimisticGuid(m.guid)) {
+                val sameText = MessageDeduplicator.normalizeText(m.cleanText) == normItemText
+                // Asymmetric window: a server echo can land slightly before the local createdAt
+                // (clock skew, up to 5s) or up to ECHO_WINDOW_MS after it. An earlier identical
+                // text sent well before this item (e.g. "here" 75s ago) must NOT count as this
+                // item's echo, or the later send would be silently dropped on retry.
+                val withinWindow = m.dateCreated > 0L && item.createdAt > 0L &&
+                    m.dateCreated >= item.createdAt - ECHO_LOOKBACK_MS &&
+                    m.dateCreated <= item.createdAt + MessageDeduplicator.ECHO_WINDOW_MS
+                if (sameText && withinWindow) return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * True when a send failure is likely transient (park dead zone, DNS failure, socket timeout,
+     * proxy 502/503/504, HTTP 429) and safe to auto-retry when signal returns.
+     * Apple Messages rejections (error != 0), bad passwords, bad URLs, and TLS/cleartext policy
+     * errors are NOT auto-retried, though they stay available for manual tap-to-retry.
      */
     fun isTransientError(e: Throwable): Boolean = when (e) {
         is BbError.BadPassword -> false
         is BbError.BadUrl -> false
+        is BbError.Insecure -> false
+        is BbError.Tls -> false
+        is BbError.Unreachable -> true
+        is BbError.Throttled -> true
         is BbError.Server -> {
             if (e.appleError != null && e.appleError != 0) false
             else e.code in setOf(408, 429, 502, 503, 504)
@@ -47,7 +120,8 @@ object OutboxPolicy {
             val msg = e.message?.lowercase().orEmpty()
             msg.contains("timeout") || msg.contains("failed to connect") ||
                 msg.contains("unable to resolve host") || msg.contains("network") ||
-                msg.contains("socket") || msg.contains("reset")
+                msg.contains("socket") || msg.contains("reset") ||
+                msg.contains("didn't respond in time") || msg.contains("connection to the server was lost")
         }
     }
 }
@@ -85,21 +159,45 @@ class OutboxStore(
     fun eligibleForAutoRetry(maxAttempts: Int = OutboxPolicy.MAX_AUTO_ATTEMPTS): List<OutboxItem> =
         loadItems().filter { it.canAutoRetry(maxAttempts) }
 
+    fun readyForAutoRetry(
+        nowMs: Long = System.currentTimeMillis(),
+        maxAttempts: Int = OutboxPolicy.MAX_AUTO_ATTEMPTS,
+    ): List<OutboxItem> = loadItems().filter { OutboxPolicy.isReadyForRetry(it, nowMs, maxAttempts) }
+
     fun upsert(item: OutboxItem) = synchronized(lock) {
         val snap = load()
         val updated = snap.items.filterNot { it.tempGuid == item.tempGuid } + item
         saveLocked(snap.copy(items = updated))
     }
 
-    fun markAttempt(tempGuid: String, error: String?, autoRetryable: Boolean) = synchronized(lock) {
+    fun markAttempt(
+        tempGuid: String,
+        error: String?,
+        autoRetryable: Boolean,
+        attemptedAt: Long = System.currentTimeMillis(),
+    ) = synchronized(lock) {
         val snap = load()
         val updated = snap.items.map { item ->
             if (item.tempGuid == tempGuid) {
                 item.copy(
                     attempts = item.attempts + 1,
+                    lastAttemptAt = attemptedAt,
                     lastError = error,
                     autoRetryable = autoRetryable,
                 )
+            } else {
+                item
+            }
+        }
+        saveLocked(snap.copy(items = updated))
+    }
+
+    /** Resets retry counter/backoff when Cody manually taps Retry on a failed message. */
+    fun resetForManualRetry(tempGuid: String) = synchronized(lock) {
+        val snap = load()
+        val updated = snap.items.map { item ->
+            if (item.tempGuid == tempGuid) {
+                item.copy(attempts = 0, lastAttemptAt = 0L, autoRetryable = true)
             } else {
                 item
             }
@@ -172,6 +270,7 @@ class OutboxStore(
                             put("attachmentMime", item.attachmentMime ?: JSONObject.NULL)
                             put("createdAt", item.createdAt)
                             put("attempts", item.attempts)
+                            put("lastAttemptAt", item.lastAttemptAt)
                             put("lastError", item.lastError ?: JSONObject.NULL)
                             put("autoRetryable", item.autoRetryable)
                         }
@@ -182,25 +281,26 @@ class OutboxStore(
         put(
             "drafts",
             JSONObject().apply {
-                snapshot.drafts.forEach { (k, v) -> put(k, v) }
+                for ((k, v) in snapshot.drafts) {
+                    if (v.isNotEmpty()) put(k, v)
+                }
             },
         )
     }
 
-    private fun fromJson(j: JSONObject): Snapshot {
+    private fun fromJson(root: JSONObject): Snapshot {
         val items = ArrayList<OutboxItem>()
-        val arr = j.optJSONArray("items")
+        val arr = root.optJSONArray("items")
         if (arr != null) {
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
                 val tempGuid = o.optString("tempGuid").takeIf { it.isNotBlank() } ?: continue
-                val key = o.optString("conversationKey").takeIf { it.isNotBlank() } ?: continue
-                val transport = runCatching {
-                    OutboxTransport.valueOf(o.optString("transport", OutboxTransport.IMESSAGE.name))
-                }.getOrDefault(OutboxTransport.IMESSAGE)
+                val convKey = o.optString("conversationKey").takeIf { it.isNotBlank() } ?: continue
+                val transport = runCatching { OutboxTransport.valueOf(o.optString("transport")) }
+                    .getOrDefault(OutboxTransport.IMESSAGE)
                 items += OutboxItem(
                     tempGuid = tempGuid,
-                    conversationKey = key,
+                    conversationKey = convKey,
                     chatGuid = o.optNullableString("chatGuid"),
                     transport = transport,
                     text = o.optNullableString("text"),
@@ -209,18 +309,19 @@ class OutboxStore(
                     attachmentMime = o.optNullableString("attachmentMime"),
                     createdAt = o.optLong("createdAt", 0L),
                     attempts = o.optInt("attempts", 0),
+                    lastAttemptAt = o.optLong("lastAttemptAt", 0L),
                     lastError = o.optNullableString("lastError"),
                     autoRetryable = o.optBoolean("autoRetryable", true),
                 )
             }
         }
         val drafts = LinkedHashMap<String, String>()
-        val dObj = j.optJSONObject("drafts")
+        val dObj = root.optJSONObject("drafts")
         if (dObj != null) {
             val keys = dObj.keys()
             while (keys.hasNext()) {
                 val k = keys.next()
-                val v = dObj.optString(k, "")
+                val v = dObj.optString(k)
                 if (v.isNotEmpty()) drafts[k] = v
             }
         }
@@ -228,5 +329,5 @@ class OutboxStore(
     }
 
     private fun JSONObject.optNullableString(key: String): String? =
-        if (isNull(key)) null else optString(key).takeIf { it.isNotBlank() && it != "null" }
+        if (!has(key) || isNull(key)) null else optString(key).takeIf { it.isNotEmpty() }
 }

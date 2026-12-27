@@ -149,11 +149,25 @@ class BlueBubblesKeepAliveService : Service(), RealtimeClient.Listener {
     private var currentStatus: String = STATUS_RECONNECTING
 
     // Standalone background connection state (used only when uiAttached == false)
+    private val standaloneLock = Any()
+    @Volatile
     private var standaloneClient: BlueBubblesClient? = null
+    @Volatile
+    private var standalonePassword: String? = null
+    @Volatile
     private var standaloneRealtime: RealtimeClient? = null
     private var standalonePollJob: Job? = null
     private var standaloneNetworkCb: ConnectivityManager.NetworkCallback? = null
-    private val seenGuids = ConcurrentHashMap.newKeySet<String>()
+    @Volatile
+    private var activeNetworkHandle: Long? = null
+    /** Set when the default network is lost, so the next onAvailable forces a zombie-socket replacement. */
+    @Volatile
+    private var networkLost = false
+    @Volatile
+    private var initialSnapshotLoaded: Boolean = false
+    /** Insertion-ordered so eviction drops the oldest GUIDs first (FIFO). Guarded by [seenLock]. */
+    private val seenGuids = LinkedHashSet<String>()
+    private val seenLock = Any()
     private val chatsByGuid = ConcurrentHashMap<String, Chat>()
     private val contactNames = ConcurrentHashMap<String, String>()
 
@@ -233,13 +247,28 @@ class BlueBubblesKeepAliveService : Service(), RealtimeClient.Listener {
         } else {
             0
         }
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
+        runCatching { ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType) }
     }
 
     private fun updateNotification(statusText: String) {
         currentStatus = statusText
         val nm = getSystemService(NotificationManager::class.java) ?: return
         nm.notify(NOTIFICATION_ID, buildNotification(statusText))
+    }
+
+    private fun connectStandaloneRealtime(force: Boolean) {
+        val next: RealtimeClient = synchronized(standaloneLock) {
+            if (uiAttached) return
+            val c = standaloneClient ?: return
+            val pw = standalonePassword ?: return
+            val existing = standaloneRealtime
+            if (!force && existing != null && existing.isConnected) return
+            existing?.disconnect()
+            RealtimeClient(c.baseUrl, pw, c.http, this@BlueBubblesKeepAliveService, c.realtimeHttp).also {
+                standaloneRealtime = it
+            }
+        }
+        next.connect()
     }
 
     private fun startStandaloneIfConfigured() {
@@ -254,6 +283,8 @@ class BlueBubblesKeepAliveService : Service(), RealtimeClient.Listener {
 
         val client = BlueBubblesClient(url, creds.password, creds.trustSelfSigned)
         standaloneClient = client
+        standalonePassword = creds.password
+        initialSnapshotLoaded = false
         updateNotification(STATUS_RECONNECTING)
         observeNetworkStandalone()
 
@@ -266,16 +297,16 @@ class BlueBubblesKeepAliveService : Service(), RealtimeClient.Listener {
                         if (k.isNotEmpty()) contactNames.putIfAbsent(k, c.displayName)
                     }
                 }
-                val initialChats = runCatching { client.chats() }.getOrDefault(emptyList())
-                initialChats.forEach { ch ->
-                    chatsByGuid[ch.guid] = ch
-                    ch.lastMessage?.guid?.let { seenGuids.add(it) }
+                val initialChats = runCatching { client.chats() }.getOrNull()
+                if (initialChats != null) {
+                    initialChats.forEach { ch ->
+                        chatsByGuid[ch.guid] = ch
+                        ch.lastMessage?.guid?.let { rememberSeen(it) }
+                    }
+                    initialSnapshotLoaded = true
                 }
                 if (uiAttached) return@launch
-                standaloneRealtime?.disconnect()
-                standaloneRealtime = RealtimeClient(client.baseUrl, creds.password, client.http, this@BlueBubblesKeepAliveService).also {
-                    it.connect()
-                }
+                connectStandaloneRealtime(force = false)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Throwable) {
@@ -293,20 +324,36 @@ class BlueBubblesKeepAliveService : Service(), RealtimeClient.Listener {
         }
     }
 
+    private fun rememberSeen(guid: String): Boolean = synchronized(seenLock) {
+        val added = seenGuids.add(guid)
+        if (seenGuids.size > 1000) {
+            val iter = seenGuids.iterator()
+            var removed = 0
+            while (iter.hasNext() && removed < 200) {
+                iter.next()
+                iter.remove()
+                removed++
+            }
+        }
+        added
+    }
+
     private suspend fun pollStandaloneOnce() {
         val c = standaloneClient ?: return
         try {
             val fresh = c.chats()
+            val firstSnapshot = !initialSnapshotLoaded
             for (ch in fresh) {
                 val prev = chatsByGuid[ch.guid]
                 chatsByGuid[ch.guid] = ch
                 val m = ch.lastMessage ?: continue
-                if (prev != null && m.guid != prev.lastMessage?.guid) {
+                if (firstSnapshot) {
+                    rememberSeen(m.guid)
+                } else if (prev == null || m.guid != prev.lastMessage?.guid) {
                     handleStandaloneMessage(m.copy(chatGuid = ch.guid))
-                } else if (prev == null) {
-                    seenGuids.add(m.guid)
                 }
             }
+            if (firstSnapshot) initialSnapshotLoaded = true
         } catch (e: CancellationException) {
             throw e
         } catch (_: Throwable) {
@@ -319,17 +366,26 @@ class BlueBubblesKeepAliveService : Service(), RealtimeClient.Listener {
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 if (uiAttached) return
+                val handle = network.networkHandle
+                val switched = networkLost || (activeNetworkHandle != null && activeNetworkHandle != handle)
+                networkLost = false
+                activeNetworkHandle = handle
                 serviceScope.launch {
-                    val c = standaloneClient ?: return@launch
-                    if (standaloneRealtime?.isConnected != true) {
-                        val creds = SecureStore(this@BlueBubblesKeepAliveService).load()
-                        standaloneRealtime?.disconnect()
-                        standaloneRealtime = RealtimeClient(c.baseUrl, creds.password, c.http, this@BlueBubblesKeepAliveService).also {
-                            it.connect()
-                        }
-                    }
+                    if (standaloneClient == null) return@launch
+                    // Force a clean reconnect on Wi-Fi <-> 5G switch so a zombie socket on the old
+                    // interface doesn't stay stuck reporting isConnected == true.
+                    connectStandaloneRealtime(force = switched)
                     pollStandaloneOnce()
                 }
+            }
+
+            override fun onLost(network: Network) {
+                // Retain activeNetworkHandle across the loss so the next onAvailable can still
+                // detect a handle change, and flag the loss so even the same handle reconnects.
+                if (activeNetworkHandle == null || activeNetworkHandle == network.networkHandle) {
+                    networkLost = true
+                }
+                if (!uiAttached) updateNotification(STATUS_RECONNECTING)
             }
         }
         runCatching {
@@ -341,9 +397,15 @@ class BlueBubblesKeepAliveService : Service(), RealtimeClient.Listener {
     private fun stopStandalone() {
         standalonePollJob?.cancel()
         standalonePollJob = null
-        standaloneRealtime?.disconnect()
-        standaloneRealtime = null
-        standaloneClient = null
+        synchronized(standaloneLock) {
+            standaloneRealtime?.disconnect()
+            standaloneRealtime = null
+            standaloneClient = null
+            standalonePassword = null
+        }
+        activeNetworkHandle = null
+        networkLost = false
+        initialSnapshotLoaded = false
         standaloneNetworkCb?.let { cb ->
             runCatching {
                 val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -356,7 +418,7 @@ class BlueBubblesKeepAliveService : Service(), RealtimeClient.Listener {
     private fun handleStandaloneMessage(m: Message) {
         if (uiAttached) return
         if (m.isFromMe || m.isGroupEvent) return
-        if (!seenGuids.add(m.guid)) return
+        if (!rememberSeen(m.guid)) return
         val app = application as? BuddyApp
         if (app?.isForeground == true) return
         val local = runCatching { LocalStore(this).load() }.getOrNull()

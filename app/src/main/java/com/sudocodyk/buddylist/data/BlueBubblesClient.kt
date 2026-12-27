@@ -6,6 +6,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -69,7 +70,8 @@ class BlueBubblesClient(
     }
 
     val http: OkHttpClient = buildHttpClient(trustSelfSigned)
-    private val sendHttp: OkHttpClient = http.newBuilder().readTimeout(150, TimeUnit.SECONDS).build()
+    val realtimeHttp: OkHttpClient = http.newBuilder().pingInterval(25, TimeUnit.SECONDS).build()
+    private val sendHttp: OkHttpClient = http.newBuilder().readTimeout(150, TimeUnit.SECONDS).writeTimeout(90, TimeUnit.SECONDS).build()
 
     companion object {
         private val JSON = "application/json; charset=utf-8".toMediaType()
@@ -204,6 +206,9 @@ class BlueBubblesClient(
             val json = try {
                 JSONObject(body)
             } catch (e: Exception) {
+                if (!r.isSuccessful && r.code in setOf(408, 429, 502, 503, 504)) {
+                    throw BbError.Server(r.code, "The server is temporarily unavailable (${r.code}).")
+                }
                 if (r.isSuccessful || body.trimStart().startsWith("<")) throw BbError.NotBlueBubbles()
                 throw BbError.Server(r.code, "The server returned an error (${r.code}).")
             }
@@ -312,7 +317,7 @@ class BlueBubblesClient(
             .addFormDataPart("tempGuid", tempGuid)
             .addFormDataPart("name", name)
             .addFormDataPart("method", method)
-            .addFormDataPart("attachment", name, file.asRequestBody(mime.toMediaType()))
+            .addFormDataPart("attachment", name, file.asRequestBody(mime.toMediaTypeOrNull() ?: "application/octet-stream".toMediaType()))
             .build()
         val req = Request.Builder().url(url("api/v1/message/attachment")).post(body).build()
         val j = exec(req, sendHttp)

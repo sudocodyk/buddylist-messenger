@@ -127,6 +127,15 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
     private val outboxFilesDir = File(app.filesDir, "outbox")
     private val outboxStore = OutboxStore(File(app.filesDir, OutboxStore.FILE_NAME), outboxFilesDir)
     private val outboxInFlight = HashSet<String>()
+    /** Local file paths for pending/failed outbox image attachments (tempGuid -> absolutePath). */
+    val outboxImagePaths = mutableStateMapOf<String, String>()
+    private val historyLoaded = HashSet<String>()
+    private var syncJob: Job? = null
+    private var outboxRetryJob: Job? = null
+    private var outboxRetryScheduledAt: Long = 0L
+    private var activeNetworkHandle: Long? = null
+    /** Set when the default network is lost, so the next onAvailable forces a zombie-socket replacement. */
+    private var networkLost = false
     private var explicitlySignedOff = false
     var pendingSharedImage by mutableStateOf<PendingSharedImage?>(null); private set
 
@@ -314,7 +323,7 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
         val conv = conversation(key)
         conv?.imessageGuid?.let { g -> if (client != null) openWindow(g) }
         // Also load the person's other BlueBubbles chats (e.g. an SMS;-; chat on the Mac) so history is complete.
-        if (client != null) conv?.bbGuids.orEmpty().filter { it != conv?.imessageGuid }.forEach { g -> if (messages[g] == null) loadHistory(g, older = false) }
+        if (client != null) conv?.bbGuids.orEmpty().filter { it != conv?.imessageGuid }.forEach { g -> if (g !in historyLoaded) loadHistory(g, older = false) }
         conv?.smsThreadId?.let { t -> loadSms(t); viewModelScope.launch(Dispatchers.IO) { sms.markRead(t) } }
         notifier.clearConversation(key)
         pendingShare?.let { setDraft(key, it); pendingShare = null }
@@ -443,6 +452,7 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
                 messages[cg] = messages[cg].orEmpty().filterNot { it.guid == failed.guid || it.tempGuid == outboxKey }
             }
         }
+        outboxImagePaths.remove(outboxKey)
         viewModelScope.launch(Dispatchers.IO) { outboxStore.remove(outboxKey, deleteAttachmentFile = true) }
     }
 
@@ -571,9 +581,22 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
         val cb = object : android.net.ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: android.net.Network) {
                 refreshUnmetered()
-                viewModelScope.launch { onNetworkAvailable() }
+                val handle = network.networkHandle
+                // If onLost ran first it kept activeNetworkHandle, but also flag the loss so a
+                // same-handle or cleared-handle return still counts as a transition.
+                val switched = networkLost || (activeNetworkHandle != null && activeNetworkHandle != handle)
+                networkLost = false
+                activeNetworkHandle = handle
+                viewModelScope.launch { onNetworkAvailable(networkSwitched = switched) }
             }
-            override fun onLost(network: android.net.Network) = refreshUnmetered()
+            override fun onLost(network: android.net.Network) {
+                refreshUnmetered()
+                // Keep activeNetworkHandle so the following onAvailable can compare handles,
+                // and remember the loss in case the handle is later cleared or reused.
+                if (activeNetworkHandle == null || activeNetworkHandle == network.networkHandle) {
+                    networkLost = true
+                }
+            }
             override fun onCapabilitiesChanged(network: android.net.Network, caps: android.net.NetworkCapabilities) = refreshUnmetered()
         }
         try {
@@ -587,6 +610,9 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
 
     init {
         outboxStore.loadDrafts().forEach { (k, v) -> drafts[k] = v }
+        viewModelScope.launch(Dispatchers.IO) {
+            OutgoingImagePrep.cleanupStaleTempDirs(getApplication<Application>().filesDir, getApplication<Application>().cacheDir)
+        }
         observeNetwork()
         buddyApp.onForeground = { viewModelScope.launch { onAppForeground() } }
         if (!book.migratedLegacy) updateBook { BuddyBookOps.migrateLegacy(it, local.assignments, local.aliases, System.currentTimeMillis()) }
@@ -750,6 +776,7 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
         hasMoreHistory.clear(); loadingHistory.clear(); openWindows.clear(); newChatTargets.clear()
         activeWindow = null
         imVisible = false
+        historyLoaded.clear(); outboxImagePaths.clear(); syncJob?.cancel(); syncJob = null; outboxRetryJob?.cancel(); outboxRetryJob = null
         lastPresence.clear(); seen.clear(); presenceReady = false; pollFailures = 0; everConnectedLive = false
     }
 
@@ -805,7 +832,7 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
     private fun startRealtime() {
         val c = client ?: return
         realtime?.disconnect()
-        realtime = RealtimeClient(c.baseUrl, creds.password, c.http, this).also { it.connect() }
+        realtime = RealtimeClient(c.baseUrl, creds.password, c.http, this, c.realtimeHttp).also { it.connect() }
         connection = ConnState.POLLING
     }
 
@@ -856,7 +883,8 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
     /** Re-reads the chat list and pulls in anything we missed (used by polling and after reconnects). */
     fun sync(live: Boolean) {
         val c = client ?: return
-        viewModelScope.launch {
+        if (syncJob?.isActive == true) return
+        syncJob = viewModelScope.launch {
             try {
                 val fresh = c.chats()
                 pollFailures = 0
@@ -897,9 +925,9 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
         )
     }
 
-    private fun onNetworkAvailable() {
+    private fun onNetworkAvailable(networkSwitched: Boolean = false) {
         if (client != null) {
-            if (realtime?.isConnected != true) {
+            if (networkSwitched || realtime?.isConnected != true) {
                 realtime?.disconnect()
                 startRealtime()
             }
@@ -1004,6 +1032,7 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
                         messages[cg] = merged
                         if (m.isFromMe && m.error == 0) {
                             val confirmedTemp = m.tempGuid ?: m.guid
+                            outboxImagePaths.remove(confirmedTemp)
                             viewModelScope.launch(Dispatchers.IO) { outboxStore.remove(confirmedTemp, deleteAttachmentFile = true) }
                         }
                     }
@@ -1030,6 +1059,7 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
         messages[cg]?.let { messages[cg] = merge(it, m) }
         if (m.isFromMe && m.error == 0 && !m.tempGuid.isNullOrBlank()) {
             val t = m.tempGuid
+            outboxImagePaths.remove(t)
             viewModelScope.launch(Dispatchers.IO) { outboxStore.remove(t, deleteAttachmentFile = true) }
         }
         val chat = chats[cg]
@@ -1080,7 +1110,7 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
         imVisible = true
         unread[chatGuid] = 0
         notifier.clear(chatGuid)
-        if (messages[chatGuid] == null && !chatGuid.startsWith(NEW_CHAT_PREFIX)) loadHistory(chatGuid, older = false)
+        if (chatGuid !in historyLoaded && !chatGuid.startsWith(NEW_CHAT_PREFIX)) loadHistory(chatGuid, older = false)
         if (chatGuid.startsWith(NEW_CHAT_PREFIX) && messages[chatGuid] == null) messages[chatGuid] = emptyList()
     }
 
@@ -1137,6 +1167,7 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
                 var list = messages[chatGuid].orEmpty()
                 for (m in page) list = merge(list, m)
                 messages[chatGuid] = list
+                historyLoaded += chatGuid
                 hasMoreHistory[chatGuid] = page.size >= HISTORY_PAGE
                 page.lastOrNull { !it.isFromMe }?.let { m -> if (m.dateCreated > (lastIncoming[chatGuid] ?: 0L)) lastIncoming[chatGuid] = m.dateCreated }
                 page.forEach { seen += it.guid }
@@ -1202,6 +1233,7 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
             if (existing.any { it.guid == item.tempGuid || it.tempGuid == item.tempGuid }) continue
             val atts = if (item.isAttachment) {
                 val f = File(item.attachmentPath!!)
+                if (f.exists()) outboxImagePaths[item.tempGuid] = f.absolutePath
                 listOf(Attachment(item.tempGuid, item.attachmentMime ?: "image/jpeg", item.attachmentName ?: f.name, if (f.exists()) f.length() else 0L))
             } else emptyList()
             val msg = Message(
@@ -1219,26 +1251,66 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
         }
     }
 
-    /** Auto-retries transient outbox items when network or BlueBubbles reconnects, without double-sending. */
+    /**
+     * Arms [outboxRetryJob] so a transient outbox failure is retried after [delayMs],
+     * even when Android never fires onLost/onAvailable (congested park 5G that stays "connected").
+     * A sooner already-scheduled retry is kept rather than postponed.
+     */
+    private fun scheduleOutboxRetry(delayMs: Long) {
+        if (client == null) return
+        val wait = delayMs.coerceAtLeast(1_000L)
+        val existing = outboxRetryJob
+        if (existing != null && existing.isActive) {
+            val scheduledAt = outboxRetryScheduledAt
+            val remaining = if (scheduledAt > 0L) scheduledAt - System.currentTimeMillis() else Long.MAX_VALUE
+            if (remaining in 1..wait) return
+        }
+        existing?.cancel()
+        outboxRetryScheduledAt = System.currentTimeMillis() + wait
+        outboxRetryJob = viewModelScope.launch {
+            delay(wait)
+            outboxRetryScheduledAt = 0L
+            flushOutbox()
+        }
+    }
+
+    /** After a transient send failure, schedule the backoff retry for that outbox item. */
+    private fun scheduleRetryAfterTransientFailure(tempGuid: String) {
+        viewModelScope.launch {
+            val item = withContext(Dispatchers.IO) { outboxStore.find(tempGuid) } ?: return@launch
+            val delayMs = OutboxPolicy.nextRetryDelayMs(listOf(item)) ?: return@launch
+            scheduleOutboxRetry(delayMs)
+        }
+    }
+
+    /** Auto-retries transient outbox items with exponential backoff and server-echo dedup. */
     fun flushOutbox() {
         if (client == null) return
         viewModelScope.launch {
+            val nowMs = System.currentTimeMillis()
             val eligible = withContext(Dispatchers.IO) { outboxStore.eligibleForAutoRetry() }
+            val waitingForBackoff = ArrayList<OutboxItem>()
             for (item in eligible) {
                 if (item.transport != OutboxTransport.IMESSAGE) continue
                 if (item.tempGuid in outboxInFlight) continue
                 val targetGuid = item.chatGuid ?: conversation(item.conversationKey)?.imessageGuid ?: continue
-                val alreadyConfirmed = messages[targetGuid].orEmpty().any {
-                    (it.tempGuid == item.tempGuid || it.guid == item.tempGuid) &&
-                        it.localState == Message.LocalState.CONFIRMED && it.error == 0
+                val recent = buildList {
+                    addAll(messages[targetGuid].orEmpty())
+                    chats[targetGuid]?.lastMessage?.let { add(it) }
                 }
-                if (alreadyConfirmed) {
+                if (OutboxPolicy.alreadyDeliveredInChat(item, recent)) {
+                    outboxImagePaths.remove(item.tempGuid)
                     withContext(Dispatchers.IO) { outboxStore.remove(item.tempGuid, deleteAttachmentFile = true) }
+                    continue
+                }
+                if (!OutboxPolicy.isReadyForRetry(item, nowMs)) {
+                    waitingForBackoff += item
                     continue
                 }
                 if (item.isAttachment) {
                     val f = File(item.attachmentPath!!)
                     if (!f.exists()) {
+                        outboxImagePaths.remove(item.tempGuid)
                         withContext(Dispatchers.IO) { outboxStore.remove(item.tempGuid, deleteAttachmentFile = false) }
                         continue
                     }
@@ -1252,6 +1324,8 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
                     send(targetGuid, item.text, existingTempGuid = item.tempGuid, silentOnTransient = true)
                 }
             }
+            val nextDelay = OutboxPolicy.nextRetryDelayMs(waitingForBackoff, System.currentTimeMillis())
+            if (nextDelay != null) scheduleOutboxRetry(nextDelay)
         }
     }
 
@@ -1290,6 +1364,7 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
                             text = text,
                             createdAt = prev?.createdAt ?: System.currentTimeMillis(),
                             attempts = prev?.attempts ?: 0,
+                            lastAttemptAt = prev?.lastAttemptAt ?: 0L,
                             lastError = prev?.lastError,
                             autoRetryable = true,
                         )
@@ -1327,6 +1402,7 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
                 val baseWhy = sendFailureText(e, chatGuid, sendMethod())
                 val why = if (transient) "$baseWhy\n\nQueued in outbox — Buddy List will retry automatically when signal returns." else baseWhy
                 withContext(Dispatchers.IO) { outboxStore.markAttempt(temp, why, autoRetryable = transient) }
+                if (transient) scheduleRetryAfterTransientFailure(temp)
                 messages[chatGuid] = messages[chatGuid].orEmpty().map {
                     if (it.guid == temp || it.tempGuid == temp) it.copy(localState = Message.LocalState.FAILED, localError = why) else it
                 }
@@ -1354,10 +1430,21 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
 
     fun retry(chatGuid: String, failed: Message) {
         val outboxKey = failed.tempGuid ?: failed.guid
-        val saved = outboxStore.find(outboxKey)
+        viewModelScope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                val found = outboxStore.find(outboxKey)
+                if (found != null) outboxStore.resetForManualRetry(found.tempGuid)
+                found
+            }
+            retryAfterLookup(chatGuid, failed, outboxKey, saved)
+        }
+    }
+
+    private fun retryAfterLookup(chatGuid: String, failed: Message, outboxKey: String, saved: OutboxItem?) {
         if (saved != null && saved.isAttachment) {
             val file = File(saved.attachmentPath!!)
             if (!file.exists()) {
+                outboxImagePaths.remove(outboxKey)
                 viewModelScope.launch(Dispatchers.IO) { outboxStore.remove(outboxKey, deleteAttachmentFile = false) }
                 dialog = AimDialog("Picture Not Sent", "The saved picture file is no longer available. Tap + to pick and send it again.")
                 return
@@ -1421,6 +1508,7 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
             return
         }
         if (!outboxInFlight.add(temp)) return
+        outboxImagePaths[temp] = prepared.file.absolutePath
         val convoKey = conversationKeyForChat(chatGuid)
         val existingList = messages[chatGuid].orEmpty()
         val pending = Message(
@@ -1454,6 +1542,7 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
                             attachmentMime = prepared.mime,
                             createdAt = prev?.createdAt ?: System.currentTimeMillis(),
                             attempts = prev?.attempts ?: 0,
+                            lastAttemptAt = prev?.lastAttemptAt ?: 0L,
                             lastError = prev?.lastError,
                             autoRetryable = true,
                         )
@@ -1465,6 +1554,7 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
                     withContext(Dispatchers.IO) { outboxStore.markAttempt(temp, SendDiagnostics.appleErrorText(sent.error), autoRetryable = false) }
                     return@launch
                 }
+                outboxImagePaths.remove(temp)
                 withContext(Dispatchers.IO) { outboxStore.remove(temp, deleteAttachmentFile = true) }
                 val list = messages[chatGuid].orEmpty()
                 messages[chatGuid] = if (sent != null) merge(list, sent.copy(tempGuid = temp)) else list.map {
@@ -1477,6 +1567,7 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
                 val baseWhy = sendFailureText(e, chatGuid, sendMethod())
                 val why = if (transient) "$baseWhy\n\nSaved in outbox — Buddy List will retry automatically when signal returns, or tap to retry." else baseWhy
                 withContext(Dispatchers.IO) { outboxStore.markAttempt(temp, why, autoRetryable = transient) }
+                if (transient) scheduleRetryAfterTransientFailure(temp)
                 messages[chatGuid] = messages[chatGuid].orEmpty().map {
                     if (it.guid == temp || it.tempGuid == temp) it.copy(localState = Message.LocalState.FAILED, localError = why) else it
                 }
@@ -1505,28 +1596,38 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
             if (signOnJob?.isActive == true || (!explicitlySignedOff && creds.autoLogin && creds.password.isNotBlank() && creds.serverUrl.isNotBlank())) {
                 val temp = BlueBubblesClient.newTempGuid()
                 viewModelScope.launch {
-                    val prepared = withContext(Dispatchers.IO) {
-                        try {
-                            OutgoingImagePrep.prepareFile(rawFile, shared.name, shared.mime, outboxFilesDir, temp)
-                        } finally {
-                            rawFile.parentFile?.deleteRecursively()
+                    try {
+                        val prepared = withContext(Dispatchers.IO) {
+                            try {
+                                OutgoingImagePrep.prepareFile(rawFile, shared.name, shared.mime, outboxFilesDir, temp)
+                            } finally {
+                                rawFile.parentFile?.deleteRecursively()
+                            }
                         }
-                    }
-                    withContext(Dispatchers.IO) {
-                        outboxStore.upsert(
-                            OutboxItem(
-                                tempGuid = temp,
-                                conversationKey = key,
-                                chatGuid = guid,
-                                transport = OutboxTransport.IMESSAGE,
-                                attachmentPath = prepared.file.absolutePath,
-                                attachmentName = prepared.name,
-                                attachmentMime = prepared.mime,
-                                autoRetryable = true,
+                        outboxImagePaths[temp] = prepared.file.absolutePath
+                        withContext(Dispatchers.IO) {
+                            outboxStore.upsert(
+                                OutboxItem(
+                                    tempGuid = temp,
+                                    conversationKey = key,
+                                    chatGuid = guid,
+                                    transport = OutboxTransport.IMESSAGE,
+                                    attachmentPath = prepared.file.absolutePath,
+                                    attachmentName = prepared.name,
+                                    attachmentMime = prepared.mime,
+                                    autoRetryable = true,
+                                )
                             )
-                        )
+                        }
+                        when {
+                            client != null -> flushOutbox()
+                            signOnJob?.isActive != true -> signOn()
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        dialog = AimDialog("Picture Not Sent", "Couldn't prepare the shared picture: ${e.message ?: e.javaClass.simpleName}")
                     }
-                    if (signOnJob?.isActive != true) signOn()
                 }
             } else {
                 rawFile.parentFile?.deleteRecursively()
@@ -1791,7 +1892,7 @@ class BuddyViewModel(app: Application) : AndroidViewModel(app), RealtimeClient.L
         intent.getStringExtra(Notifier.EXTRA_CHAT)?.let { guid ->
             val chat = chats[guid]
             if (chat == null) { pendingOpen = guid; return }
-            val key = if (chat.isGroup) ConversationMerge.groupKey(guid) else AddressKey.of(chat.participants.firstOrNull()?.address ?: chat.chatIdentifier)
+            val key = if (chat.isGroup) ConversationMerge.groupKey(guid) else AddressKey.of(chat.participants.firstOrNull()?.address ?: chat.chatIdentifier ?: guid.substringAfterLast(';'))
             openConversation(key)
             return
         }

@@ -37,9 +37,11 @@ object OutgoingImagePrep {
     fun copyUriToFile(context: Context, uri: Uri, destDir: File): CopiedUri {
         val resolver = context.contentResolver
         val mime = resolver.getType(uri)?.takeIf { it.isNotBlank() } ?: "image/jpeg"
-        var name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cur ->
-            if (cur.moveToFirst()) cur.getString(0) else null
-        } ?: "picture"
+        var name = runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cur ->
+                if (cur.moveToFirst()) cur.getString(0) else null
+            }
+        }.getOrNull() ?: "picture"
         name = name.replace('/', '_').replace('\\', '_').trim().ifBlank { "picture" }
         if (!name.contains('.')) {
             val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: "jpg"
@@ -122,26 +124,30 @@ object OutgoingImagePrep {
             return PreparedImage(dest, safeName, originalMime)
         }
 
-        val oriented = applyExifOrientation(decoded, orientation)
-        if (oriented !== decoded) decoded.recycle()
-
-        val (targetW, targetH) = ImagePrepMath.targetDimensions(oriented.width, oriented.height)
-        val finalBitmap = if (oriented.width > targetW || oriented.height > targetH) {
-            Bitmap.createScaledBitmap(oriented, targetW, targetH, true).also {
-                if (it !== oriented) oriented.recycle()
-            }
-        } else {
-            oriented
-        }
-
+        var oriented: Bitmap = decoded
+        var finalBitmap: Bitmap? = null
         val outName = ImagePrepMath.jpegOutputName(safeName)
         val outFile = File(targetDir, outName)
         try {
+            oriented = applyExifOrientation(decoded, orientation)
+            if (oriented !== decoded) decoded.recycle()
+
+            val (targetW, targetH) = ImagePrepMath.targetDimensions(oriented.width, oriented.height)
+            finalBitmap = if (oriented.width > targetW || oriented.height > targetH) {
+                Bitmap.createScaledBitmap(oriented, targetW, targetH, true).also {
+                    if (it !== oriented) oriented.recycle()
+                }
+            } else {
+                oriented
+            }
             outFile.outputStream().use { out ->
                 finalBitmap.compress(Bitmap.CompressFormat.JPEG, ImagePrepMath.JPEG_QUALITY, out)
             }
         } finally {
-            finalBitmap.recycle()
+            val f = finalBitmap
+            if (f != null && !f.isRecycled) f.recycle()
+            if (!oriented.isRecycled) oriented.recycle()
+            if (!decoded.isRecycled) decoded.recycle()
         }
         return PreparedImage(outFile, outName, "image/jpeg")
     }
@@ -165,5 +171,25 @@ object OutgoingImagePrep {
             else -> return bitmap
         }
         return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, m, true)
+    }
+
+    /**
+     * Best-effort startup cleanup for abandoned temporary photo staging/share directories so
+     * multi-day trips don't accumulate orphaned 50 MP copies. Never touches active outbox items.
+     */
+    fun cleanupStaleTempDirs(
+        filesDir: File,
+        cacheDir: File,
+        nowMs: Long = System.currentTimeMillis(),
+        maxAgeMs: Long = 24L * 60 * 60 * 1000,
+    ) {
+        val dirs = listOf(File(filesDir, "shared_incoming"), File(cacheDir, "outgoing_stage"))
+        for (root in dirs) {
+            if (!root.isDirectory) continue
+            root.listFiles()?.forEach { child ->
+                val age = nowMs - child.lastModified()
+                if (age >= maxAgeMs) runCatching { child.deleteRecursively() }
+            }
+        }
     }
 }

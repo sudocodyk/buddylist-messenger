@@ -248,7 +248,7 @@ fun AppRoot(vm: BuddyViewModel) {
                             onEnsureVideoPoster = vm::ensureVideoPoster,
                         ),
                         imageLoader = vm.imageLoader ?: vm.localImageLoader,
-                        imageUrl = { a -> if (a.guid.startsWith("content://")) a.guid else vm.client?.attachmentUrl(a.guid, width = 480) },
+                        imageUrl = { a -> vm.outboxImagePaths[a.guid] ?: if (a.guid.startsWith("content://")) a.guid else vm.client?.attachmentUrl(a.guid, width = 480) },
                         videoPosterUrl = { a -> vm.videoPosters[a.guid] },
                         videoPosterDeferred = { a -> vm.deferredVideoPosters[a.guid] == true },
                         isUnmetered = unmeteredNetwork,
@@ -325,7 +325,7 @@ fun AppRoot(vm: BuddyViewModel) {
                     )
                     runCatching { context.startActivity(intent) }
                 },
-                onBrowseFiles = { browseFiles.launch("image/*") },
+                onBrowseFiles = { runCatching { browseFiles.launch("image/*") } },
                 onSend = { uri ->
                     photoSheetGuid = null
                     stagedBrowseUri = null

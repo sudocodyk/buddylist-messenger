@@ -42,7 +42,7 @@ class V211PhotoGridTest {
     fun blueBubblesClientStreamsAttachmentsWithoutReadBytes() {
         val clientSrc = repoFile("src/main/java/com/sudocodyk/buddylist/data/BlueBubblesClient.kt").readText()
         val send = clientSrc.substringAfter("suspend fun sendAttachment").substringBefore("suspend fun downloadAttachment")
-        assertTrue(send.contains("file.asRequestBody(mime.toMediaType())"))
+        assertTrue(send.contains("file.asRequestBody("))
         assertFalse(send.contains("readBytes()"))
     }
 
@@ -106,8 +106,8 @@ class V211PhotoGridTest {
     @Test
     fun gradleVersionBumpedTo211Code8() {
         val gradle = repoFile("build.gradle.kts").readText()
-        assertTrue(gradle.contains("versionCode = 8"))
-        assertTrue(gradle.contains("versionName = \"2.1.1\""))
+        assertTrue(gradle.contains("versionCode = 9"))
+        assertTrue(gradle.contains("versionName = \"2.1.2\""))
     }
 
     @Test

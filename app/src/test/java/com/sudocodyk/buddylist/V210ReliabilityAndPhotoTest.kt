@@ -246,14 +246,14 @@ class V210ReliabilityAndPhotoTest {
     @Test
     fun blueBubblesClientStreamsAttachmentsFromDiskInsteadOfReadBytes() {
         val clientSrc = repoFile("src/main/java/com/sudocodyk/buddylist/data/BlueBubblesClient.kt").readText()
-        assertTrue(clientSrc.contains("file.asRequestBody(mime.toMediaType())"))
+        assertTrue(clientSrc.contains("file.asRequestBody("))
         assertFalse(clientSrc.contains("file.readBytes().toRequestBody"))
     }
 
     @Test
     fun gradleVersionBumpedTo210Code7() {
         val gradle = repoFile("build.gradle.kts").readText()
-        assertTrue(gradle.contains("versionCode = 8"))
-        assertTrue(gradle.contains("versionName = \"2.1.1\""))
+        assertTrue(gradle.contains("versionCode = 9"))
+        assertTrue(gradle.contains("versionName = \"2.1.2\""))
     }
 }
